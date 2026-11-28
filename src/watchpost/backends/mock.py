@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from pathlib import Path
 
-from watchpost.bubbles import extract_sections, split_into_bubbles
+from watchpost.bubbles import extract_sections, normalize_optional_section, split_into_bubbles
 from watchpost.models import AgentResult, AutonomyMode, ChannelConfig, TriageMode
 
 _QA_KEYWORDS = ("?", "？", "吗", "更新", "几个", "几号", "多久", "eta", "status", "ready", "rollout", "version")
@@ -153,13 +153,12 @@ class MockAgentBackend:
     def _parse_result(self, raw_text: str, triage: TriageMode) -> AgentResult:
         sec = extract_sections(raw_text)
         summary_bubbles = split_into_bubbles(sec.get("summary", raw_text), max_bubbles=3)
-        att = sec.get("attention", "").strip()
-        if att.lower() in {"none", "n/a", "-", "无"}:
-            att = ""
+        att = normalize_optional_section(sec.get("attention", ""))
+        reply = normalize_optional_section(sec.get("suggested_reply", ""))
         return AgentResult(
             raw_text=raw_text,
             summary_bubbles=summary_bubbles,
-            suggested_reply=sec.get("suggested_reply", "").strip(),
+            suggested_reply=reply,
             needs_attention=att,
             triage_mode=triage,
         )

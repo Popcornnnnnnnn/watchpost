@@ -9,7 +9,7 @@ import re
 import uuid
 from pathlib import Path
 
-from watchpost.bubbles import extract_sections, split_into_bubbles
+from watchpost.bubbles import extract_sections, normalize_optional_section, split_into_bubbles
 from watchpost.models import AgentResult, AutonomyMode, ChannelConfig, TriageMode
 from watchpost.security import kill_process_tree
 
@@ -271,14 +271,13 @@ class CLIAgentBackend:
         extracted = cls._extract_reply_text(raw_text)
         sec = extract_sections(extracted)
         summary = sec.get("summary") or extracted
-        att = sec.get("attention", "").strip()
-        if att.lower() in {"none", "n/a", "-", "无", "暂无", "无需处理", "不需要"}:
-            att = ""
+        att = normalize_optional_section(sec.get("attention", ""))
+        reply = normalize_optional_section(sec.get("suggested_reply", ""))
         mode = TriageMode.mode_4_bug if att else TriageMode.mode_1_qa
         return AgentResult(
             raw_text=extracted,
             summary_bubbles=split_into_bubbles(summary, max_bubbles=3),
-            suggested_reply=sec.get("suggested_reply", "").strip(),
+            suggested_reply=reply,
             needs_attention=att,
             triage_mode=mode,
         )

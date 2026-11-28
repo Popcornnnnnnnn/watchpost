@@ -143,7 +143,7 @@ End with these exact plain-text headings (NO Markdown, no `**`/`*`/`` ` ``/`#`, 
 （1–3 段极短纯中文结论与排查依据。）
 
 建议回复：
-（只写发给 {target} 的简洁纯中文草稿，2–4 句短话，方便长按复制。）
+（只写发给 {target} 的简洁纯中文草稿，2–4 句短话，方便长按复制；若当前问题不需要对外回复，一律写 `无`。）
 
 需要注意：
 （仅当需要主人回复 `go` 批准执行代码修改、部署或重启时，写 1 句 40 字以内的纯中文待审批说明；普通排查提醒、无法连网或无需执行动作时一律写 `无`。）"""
@@ -155,7 +155,7 @@ Summary:
 (1–3 very short conversational paragraphs, 1–2 brief sentences each, leading with the main answer.)
 
 Suggested Reply:
-(ONLY the concise copy-ready draft for {target}, with zero extra labels inside it.)
+(ONLY the concise copy-ready draft for {target}, with zero extra labels inside it; write `None` if no external reply is needed.)
 
 Needs Attention:
 (Write `None` unless explicit owner `"go"` approval is needed for a concrete code edit, deploy, or restart; do NOT put general caveats or FYIs here.)"""
@@ -338,9 +338,9 @@ def build_owner_steer_prompt(
         else "Follow the owner's guidance below and keep all draft-only external chat rules intact."
     )
     fmt_hint = (
-        "EXPLICIT LANGUAGE REQUEST (OVERRIDES DEFAULT ENGLISH): 请严格全程使用自然简体中文、手机短气泡风格回复（1–3 段极短纯中文，每段约 30–65 字，禁止任何 Markdown 符号），并使用纯文本标题（总结：、建议回复：、需要注意：）。"
+        "EXPLICIT LANGUAGE REQUEST (OVERRIDES DEFAULT ENGLISH): 请严格全程使用自然简体中文、手机短气泡风格回复（1–3 段极短纯中文，每段约 30–65 字，禁止任何 Markdown 符号），并使用纯文本标题（总结：、建议回复：、需要注意：）。若主人只是内部追问或无需对外回复，建议回复：一律写 无。"
         if language.lower().startswith("zh")
-        else "Use short plain-text headings (`Summary:`, `Suggested Reply:`, `Needs Attention:`)."
+        else "Use short plain-text headings (`Summary:`, `Suggested Reply:`, `Needs Attention:`). Write `None` under `Suggested Reply:` when no external reply is needed."
     )
     return (
         f"[Watchpost — Owner Decision]\n\n"

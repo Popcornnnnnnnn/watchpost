@@ -2,7 +2,14 @@
 
 from __future__ import annotations
 
-from watchpost.bubbles import extract_sections, format_completion_bubbles, split_into_bubbles, strip_markdown
+from watchpost.backends.cli_agent import CLIAgentBackend
+from watchpost.bubbles import (
+    extract_sections,
+    format_completion_bubbles,
+    normalize_optional_section,
+    split_into_bubbles,
+    strip_markdown,
+)
 from watchpost.models import AutonomyMode, ChannelConfig, ChatType, NormalizedMessage
 from watchpost.prompts import build_new_thread_prompt, build_owner_steer_prompt, build_personal_direct_prompt
 
@@ -148,3 +155,23 @@ def test_personal_direct_prompt_enforces_chinese_override_and_english_fallback()
     assert "Summary:" in en_new and "Needs Attention:" in en_new
     assert "Do NOT use any Markdown formatting symbols" in en_new
     assert "Workspace: /tmp/ws" in en_new
+
+
+def test_empty_suggested_reply_placeholders_suppressed() -> None:
+    for placeholder in ("", "无", "无。", "暂无", "无需回复", "无需对外回复", "None", "none.", "N/A", "-", "--"):
+        assert normalize_optional_section(placeholder) == ""
+
+        raw = f"总结：\n我是 GPT。\n\n建议回复：\n{placeholder}\n\n需要注意：\n无"
+        bubbles, draft = format_completion_bubbles("将一矿技术支持群·安佳乐", raw, language="zh")
+        assert bubbles == ["【将一矿技术支持群·安佳乐】\n我是 GPT。"]
+        assert draft == ""
+        assert "下面这条可直接复制回复：" not in "\n".join(bubbles)
+
+        parsed = CLIAgentBackend._parse_output(raw)
+        assert parsed.suggested_reply == ""
+        assert parsed.needs_attention == ""
+
+    only_placeholders = "总结：\n\n建议回复：\n无\n\n需要注意：\n无"
+    fallback_bubbles, fallback_draft = format_completion_bubbles("群", only_placeholders, language="zh")
+    assert fallback_bubbles == ["【群】\n已完成，暂无输出。"]
+    assert fallback_draft == ""

@@ -13,6 +13,41 @@ _CJK_OR_PUNCT_END_RE = re.compile(r"[\u4e00-\u9fff。！？，、；：“”‘
 _CJK_OR_PUNCT_START_RE = re.compile(r"^[\u4e00-\u9fff“”‘’（【《]")
 _LEADING_BULLET_RE = re.compile(r"^\s*[-•]\s+")
 
+_EMPTY_SECTION_PLACEHOLDERS = frozenset({
+    "",
+    "none",
+    "n/a",
+    "na",
+    "null",
+    "nil",
+    "-",
+    "--",
+    "—",
+    "无",
+    "暂无",
+    "没有",
+    "无需处理",
+    "无需回复",
+    "无需对外回复",
+    "不用回复",
+    "不需要",
+    "不需回复",
+    "不需要回复",
+    "暂无需回复",
+})
+_TRAILING_SECTION_PUNCT_RE = re.compile(r"[\s。.!！;；:：]+$")
+
+
+def normalize_optional_section(text: str) -> str:
+    """Return empty string when an optional section contains only a placeholder such as `无` or `None`."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return ""
+    normalized = _TRAILING_SECTION_PUNCT_RE.sub("", cleaned).strip().lower()
+    if normalized in _EMPTY_SECTION_PLACEHOLDERS:
+        return ""
+    return cleaned
+
 _SECTION_RE = re.compile(
     r"(?im)^(?:#{2,3}\s+|)(Summary|Suggested Reply|Needs Your Attention|Needs Attention|总结|建议回复|需关注|需要注意)(?:\s*[:：][ \t]*|[ \t]*$)"
 )
@@ -184,11 +219,12 @@ def format_completion_bubbles(
         return f"{header}\n{clean_b}" if clean_b else header
 
     sections = extract_sections(response_text)
-    reply = sections.get("suggested_reply", "").strip()
+    has_sections = bool(sections)
+    reply = normalize_optional_section(sections.get("suggested_reply", ""))
     summary = sections.get("summary", "").strip()
-    attention = sections.get("attention", "").strip()
+    attention = normalize_optional_section(sections.get("attention", ""))
 
-    if not (summary or reply or attention):
+    if not has_sections:
         body = strip_markdown(response_text)
         if error and body:
             body = f"{err_prefix}{error.strip()[:180]}\n\n{body}"
@@ -208,7 +244,7 @@ def format_completion_bubbles(
     if error:
         err_line = f"{err_prefix}{error.strip()[:180]}"
         eng_bubbles[0] = f"{err_line}\n\n{eng_bubbles[0]}" if eng_bubbles else err_line
-    if attention and attention.lower() not in {"none", "n/a", "-", "无", "暂无", "无需处理", "不需要"}:
+    if attention:
         eng_bubbles.extend(split_into_bubbles(attention, max_bubbles=1))
 
     if len(eng_bubbles) > eng_max:
