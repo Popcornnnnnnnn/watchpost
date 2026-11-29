@@ -55,6 +55,9 @@ uv tool install git+https://github.com/Popcornnnnnnnn/watchpost.git
 # 或从源码安装
 git clone https://github.com/Popcornnnnnnnn/watchpost.git && cd watchpost
 uv sync --all-extras
+
+# 或运行多架构 GHCR 容器（amd64 / arm64；需自行挂载配置/数据目录与智能体 CLI）
+docker run --rm ghcr.io/popcornnnnnnnn/watchpost:latest demo
 ```
 
 ### 1. 引导式配置与 `.env` 凭据

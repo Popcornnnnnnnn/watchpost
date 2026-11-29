@@ -55,6 +55,9 @@ uv tool install git+https://github.com/Popcornnnnnnnn/watchpost.git
 # Or install from source
 git clone https://github.com/Popcornnnnnnnn/watchpost.git && cd watchpost
 uv sync --all-extras
+
+# Or run the multi-arch GHCR container (amd64 / arm64; mount config/data + agent CLI)
+docker run --rm ghcr.io/popcornnnnnnnn/watchpost:latest demo
 ```
 
 ### 1. Guided Setup & `.env` Credentials
