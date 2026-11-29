@@ -38,6 +38,10 @@ CLI_PRESETS: dict[str, dict[str, list[str]]] = {
         "start": ["gemini", "-p"],
         "steer": ["gemini", "-r", "{ref}", "-p"],
     },
+    "antigravity_cli": {
+        "start": ["antigravity", "--output-format", "json", "-p"],
+        "steer": ["antigravity", "--output-format", "json", "--resume", "{ref}", "-p"],
+    },
     "antigravity": {
         "start": ["agentapi", "new-conversation", "--"],
         "steer": ["agentapi", "send-message", "--", "{ref}"],
@@ -56,6 +60,7 @@ class CLIAgentBackend:
         steer_cmd: list[str] | None = None,
         timeout_s: float = 120.0,
         sandbox_mode: str = "",
+        model: str = "",
     ) -> None:
         if preset not in CLI_PRESETS and (not start_cmd or not steer_cmd):
             raise ValueError(f"Unknown CLI preset: {preset}")
@@ -65,6 +70,7 @@ class CLIAgentBackend:
         self._steer_cmd = list(steer_cmd or defaults["steer"])
         self._timeout_s = float(timeout_s)
         self._sandbox_mode = sandbox_mode.strip()
+        self._model = model.strip()
 
     @staticmethod
     def _resolve_write_allowed(channel: ChannelConfig | None, *, approved_go: bool = False) -> bool:
@@ -81,9 +87,30 @@ class CLIAgentBackend:
         is_steer: bool,
         channel: ChannelConfig | None,
         approved_go: bool,
+        model: str = "",
     ) -> list[str]:
         out = list(cmd)
         write_allowed = self._resolve_write_allowed(channel, approved_go=approved_go)
+
+        if self.name == "antigravity_cli":
+            flags: list[str] = []
+            eff_model = model.strip() or self._model
+            if eff_model and "--model" not in out and not any(p.startswith("--model=") for p in out):
+                flags.extend(["--model", eff_model])
+            if not write_allowed and "--sandbox" not in out and not any(p.startswith("--sandbox=") for p in out):
+                flags.append("--sandbox")
+            if "--dangerously-skip-permissions" not in out:
+                flags.append("--dangerously-skip-permissions")
+            if flags:
+                prompt_flag_idx = next(
+                    (i for i, tok in enumerate(out) if tok in {"-p", "--print", "--prompt"}),
+                    None,
+                )
+                if prompt_flag_idx is not None:
+                    out = [*out[:prompt_flag_idx], *flags, *out[prompt_flag_idx:]]
+                else:
+                    out.extend(flags)
+            return out
 
         if self.name == "codex":
             if not write_allowed:
@@ -150,18 +177,21 @@ class CLIAgentBackend:
         model: str = "",
         channel: ChannelConfig | None = None,
     ) -> tuple[str, AgentResult]:
-        del title, model
+        del title
         cmd = self._apply_preset_flags(
             self._start_cmd,
             is_steer=False,
             channel=channel,
             approved_go=False,
+            model=model,
         )
         cmd.append(prompt)
         stdout, stderr, rc = await self._run(cmd, cwd=cwd)
         if rc != 0:
             msg = (stderr or stdout or f"CLI exited {rc}").strip()[-300:]
             return "", AgentResult(raw_text=msg, error=msg)
+        if err := self._extract_error(stdout):
+            return "", AgentResult(raw_text=err, error=err)
         ref = self._extract_ref(stdout) or f"{self.name}-{uuid.uuid4().hex[:10]}"
         return ref, self._parse_output(stdout)
 
@@ -182,12 +212,15 @@ class CLIAgentBackend:
             is_steer=True,
             channel=channel,
             approved_go=approved_go,
+            model="",
         )
         cmd.append(message)
         stdout, stderr, rc = await self._run(cmd, cwd=cwd)
         if rc != 0:
             msg = (stderr or stdout or f"CLI steer exited {rc}").strip()[-300:]
             return AgentResult(raw_text=msg, error=msg)
+        if err := self._extract_error(stdout):
+            return AgentResult(raw_text=err, error=err)
         return self._parse_output(stdout)
 
     async def _run(self, cmd: list[str], *, cwd: Path) -> tuple[str, str, int]:
@@ -211,6 +244,29 @@ class CLIAgentBackend:
         )
 
     @staticmethod
+    def _extract_error(stdout: str) -> str:
+        decoder = json.JSONDecoder()
+        for line in stdout.splitlines():
+            idx = line.find("{")
+            if idx < 0:
+                continue
+            try:
+                payload, _end = decoder.raw_decode(line[idx:])
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            status = str(payload.get("status") or "").strip().upper()
+            err = payload.get("error")
+            if status in {"ERROR", "FAILED"}:
+                if isinstance(err, str) and err.strip():
+                    return err.strip()
+                if isinstance(err, dict):
+                    msg = str(err.get("message") or "").strip()
+                    return msg or json.dumps(err, ensure_ascii=False)
+        return ""
+
+    @staticmethod
     def _extract_ref(stdout: str) -> str:
         decoder = json.JSONDecoder()
         for line in stdout.splitlines():
@@ -222,7 +278,7 @@ class CLIAgentBackend:
             except json.JSONDecodeError:
                 continue
             if isinstance(payload, dict):
-                for key in ("session_id", "thread_id", "conversationId"):
+                for key in ("session_id", "thread_id", "conversationId", "conversation_id"):
                     val = payload.get(key)
                     if isinstance(val, str) and val.strip():
                         return val.strip()
@@ -253,9 +309,14 @@ class CLIAgentBackend:
                     ):
                         structured_msgs.append(item["text"])
                         continue
-                    res_val = payload.get("result")
-                    if isinstance(res_val, str) and res_val.strip():
-                        structured_msgs.append(res_val)
+                    matched_res = False
+                    for res_key in ("result", "response"):
+                        res_val = payload.get(res_key)
+                        if isinstance(res_val, str) and res_val.strip():
+                            structured_msgs.append(res_val)
+                            matched_res = True
+                            break
+                    if matched_res:
                         continue
                     if payload.get("type") in _META_EVENT_TYPES or set(payload).issubset(_META_ONLY_KEYS):
                         continue

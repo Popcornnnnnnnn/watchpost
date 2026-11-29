@@ -658,7 +658,11 @@ def main(argv: list[str] | None = None) -> int:
     p_setup.add_argument("--non-interactive", action="store_true", help="Use defaults/flags without prompting")
     p_setup.add_argument("--workspace", default="", help="Workspace directory for agent tasks")
     p_setup.add_argument("--lang", default="", choices=["", "zh", "en"], help="Reply language")
-    p_setup.add_argument("--backend", default="", choices=["", "antigravity", "claude_code", "codex", "gemini_cli", "mock"])
+    p_setup.add_argument(
+        "--backend",
+        default="",
+        choices=["", "antigravity_cli", "antigravity", "claude_code", "codex", "gemini_cli", "mock"],
+    )
     p_setup.add_argument("--backup", default=None, help="Backup failover backend (or 'none')")
     p_setup.add_argument(
         "--platform",
@@ -809,7 +813,7 @@ def main(argv: list[str] | None = None) -> int:
     p_sb.add_argument(
         "--backend",
         default="mock",
-        choices=["mock", "codex", "claude_code", "gemini_cli", "antigravity"],
+        choices=["mock", "codex", "claude_code", "gemini_cli", "antigravity_cli", "antigravity"],
         help="Agent backend to run ('mock' for instant offline testing, or real local CLI like 'codex')",
     )
     p_sb.add_argument("--cwd", default=".", help="Workspace directory the agent inspects")
@@ -836,7 +840,7 @@ def main(argv: list[str] | None = None) -> int:
     p_sbui.add_argument(
         "--backend",
         default="mock",
-        choices=["mock", "codex", "claude_code", "gemini_cli", "antigravity"],
+        choices=["mock", "codex", "claude_code", "gemini_cli", "antigravity_cli", "antigravity"],
         help="Agent backend ('mock' for offline demo, or real CLI like 'codex')",
     )
     p_sbui.add_argument("--cwd", default=".", help="Workspace directory the agent inspects")

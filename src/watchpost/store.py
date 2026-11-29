@@ -845,6 +845,26 @@ class WatchpostStore:
             ).fetchone()
         return str(row["thread_id"]) if row else ""
 
+    def get_latest_outbound_thread(self, notifier: str) -> tuple[str, float] | None:
+        """Return `(thread_id, created_at)` for the most recently bound outbound bubble."""
+        clean_notifier = (notifier or "").strip()
+        if not clean_notifier:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT thread_id, created_at
+                FROM outbound_bindings
+                WHERE notifier = ?
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (clean_notifier,),
+            ).fetchone()
+        if not row:
+            return None
+        return str(row["thread_id"]), float(row["created_at"] or 0.0)
+
     def get_metrics(self) -> dict[str, int]:
         with self._connect() as conn:
             ch_count = int(conn.execute("SELECT COUNT(*) FROM channels WHERE adapter != 'owner_direct'").fetchone()[0])

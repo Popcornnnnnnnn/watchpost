@@ -226,10 +226,12 @@ def format_completion_bubbles(
 
     if not has_sections:
         body = strip_markdown(response_text)
-        if error and body:
-            body = f"{err_prefix}{error.strip()[:180]}\n\n{body}"
-        elif error:
-            body = f"{err_prefix}{error.strip()[:180]}"
+        if error:
+            err_clean = error.strip()[:180]
+            if body and body.strip() != strip_markdown(error).strip() and body.strip() != err_clean:
+                body = f"{err_prefix}{err_clean}\n\n{body}"
+            else:
+                body = f"{err_prefix}{err_clean}"
         elif not body:
             body = empty_msg
         bubbles = split_into_bubbles(body, max_bubbles=min(4, max(1, max_bubbles)))

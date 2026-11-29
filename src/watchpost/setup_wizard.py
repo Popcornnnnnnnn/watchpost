@@ -88,15 +88,24 @@ def _env_keys_for(platform_choice: str, notifier_choice: str) -> list[str]:
 
 def detect_environment() -> dict[str, Any]:
     """Detect local OS, agent CLIs, chat CLI tools, and Whisper binaries."""
+    ag_home = Path(os.environ.get("ANTIGRAVITY_HOME", "").strip() or (Path.home() / ".gemini" / "antigravity")).expanduser()
     ag_bin = shutil.which("agentapi")
     if not ag_bin:
-        ag_home = Path(os.environ.get("ANTIGRAVITY_HOME", "").strip() or (Path.home() / ".gemini" / "antigravity")).expanduser()
         cand = ag_home / "bin" / "agentapi"
         if cand.is_file():
             ag_bin = str(cand)
 
+    ag_cli_bin = shutil.which("antigravity") or shutil.which("agy")
+    if not ag_cli_bin:
+        for cand_name in ("antigravity", "agy"):
+            cand = ag_home / "bin" / cand_name
+            if cand.is_file() and os.access(cand, os.X_OK):
+                ag_cli_bin = str(cand)
+                break
+
     detected_backends: dict[str, str] = {}
     for key, path in (
+        ("antigravity_cli", ag_cli_bin),
         ("antigravity", ag_bin),
         ("claude_code", shutil.which("claude")),
         ("codex", shutil.which("codex")),
@@ -197,10 +206,10 @@ def run_setup_wizard(
     lang_raw = _ask("Reply language (en/zh)", lang_default, interactive=interactive, input_fn=ask_fn).lower()
     language = "zh" if lang_raw.startswith("zh") else "en"
 
-    valid_backends = {"antigravity", "claude_code", "codex", "gemini_cli", "mock"}
+    valid_backends = {"antigravity_cli", "antigravity", "claude_code", "codex", "gemini_cli", "mock"}
     be_default = str(opts.get("backend") or env_info["recommended_backend"])
     backend_preset = _ask(
-        "Primary agent backend (antigravity/claude_code/codex/gemini_cli/mock)",
+        "Primary agent backend (antigravity_cli/antigravity/claude_code/codex/gemini_cli/mock)",
         be_default,
         interactive=interactive,
         input_fn=ask_fn,

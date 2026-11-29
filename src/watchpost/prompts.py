@@ -330,6 +330,7 @@ def build_owner_steer_prompt(
     *,
     approved_go: bool = False,
     language: str = "zh",
+    prior_inbound: list[str] | None = None,
 ) -> str:
     """Build a trusted steering or 'go' approval prompt from the human engineer."""
     action_note = (
@@ -342,12 +343,34 @@ def build_owner_steer_prompt(
         if language.lower().startswith("zh")
         else "Use short plain-text headings (`Summary:`, `Suggested Reply:`, `Needs Attention:`). Write `None` under `Suggested Reply:` when no external reply is needed."
     )
-    return (
-        f"[Watchpost — Owner Decision]\n\n"
-        f"{action_note}\n\n"
-        f"Owner note: {owner_message}\n\n"
-        f"{fmt_hint}"
+    parts = [
+        "[Watchpost — Owner Decision]",
+        "",
+        action_note,
+    ]
+    clean_prior = [item.strip() for item in (prior_inbound or []) if item and item.strip()]
+    if clean_prior:
+        nonce = secrets.token_hex(6)
+        prior_lines = [f"- {_sanitize_untrusted_text(item, nonce)}" for item in clean_prior]
+        parts.extend(
+            [
+                "",
+                *_wrap_untrusted(
+                    "Original Incoming Message(s) Before Retry",
+                    prior_lines,
+                    nonce,
+                ),
+            ]
+        )
+    parts.extend(
+        [
+            "",
+            f"Owner note: {owner_message}",
+            "",
+            fmt_hint,
+        ]
     )
+    return "\n".join(parts)
 
 
 def build_personal_direct_prompt(

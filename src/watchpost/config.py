@@ -175,6 +175,8 @@ class WatchpostConfig(BaseModel):
     workspace_dir: str = "."
     personal_workspace_dir: str = ""
     personal_session_ttl_s: int = 0
+    direct_reply_mode: Literal["personal_direct", "latest_thread"] = "personal_direct"
+    direct_reply_ttl_s: int = 86400
     ack_on_receive: bool | None = None
     language: str = "en"
     poll_interval_s: float = 10.0

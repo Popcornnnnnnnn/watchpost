@@ -232,6 +232,48 @@ class WatchpostEngine:
             if tok:
                 self.store.bind_outbound(ntf_name, tok, thread_id)
 
+    @staticmethod
+    def _active_owner_thread_key(notifier_name: str) -> str:
+        return f"active_owner_thread:{notifier_name.strip() or 'default'}"
+
+    def _record_active_owner_thread(self, notifier_name: str, thread_id: str) -> None:
+        if not notifier_name.strip() or not thread_id.strip():
+            return
+        self.store.set_kv(
+            self._active_owner_thread_key(notifier_name),
+            {"thread_id": thread_id, "updated_at": time.time()},
+        )
+
+    def _clear_active_owner_thread(self, notifier_name: str) -> None:
+        if not notifier_name.strip():
+            return
+        self.store.set_kv(self._active_owner_thread_key(notifier_name), {})
+
+    def _resolve_active_owner_thread(self, notifier_name: str) -> str:
+        raw = self.store.get_kv(self._active_owner_thread_key(notifier_name))
+        tid = ""
+        ts = 0.0
+        if raw is None:
+            latest = self.store.get_latest_outbound_thread(notifier_name)
+            if latest is None:
+                return ""
+            tid, ts = latest
+        elif isinstance(raw, dict) and raw.get("thread_id"):
+            tid = str(raw["thread_id"]).strip()
+            ts = float(raw.get("updated_at") or 0.0)
+        else:
+            return ""
+
+        if not tid:
+            return ""
+        ttl_s = int(getattr(self.config, "direct_reply_ttl_s", 86400) or 0)
+        if ttl_s > 0 and (time.time() - ts) > float(ttl_s):
+            return ""
+        th = self.store.get_thread(tid)
+        if th is None or th.channel_id == "personal_direct":
+            return ""
+        return th.id
+
     async def _notify_start_all(
         self,
         channel: ChannelConfig,
@@ -258,6 +300,7 @@ class WatchpostEngine:
                 else:
                     tokens = await ntf.notify_start(channel, thread, preview, is_steer=is_steer)
                 pairs.extend((ntf.name, tok) for tok in tokens if tok)
+                self._record_active_owner_thread(ntf.name, thread.id)
             except Exception as exc:
                 logger.warning("Notifier %s notify_start failed: %s", ntf.name, exc)
         return pairs
@@ -627,6 +670,7 @@ class WatchpostEngine:
                     if tok:
                         self.store.bind_outbound(ntf.name, tok, thread.id)
                         pairs.append((ntf.name, tok))
+                self._record_active_owner_thread(ntf.name, thread.id)
             except Exception as exc:
                 logger.warning("Notifier %s notify_completion failed: %s", ntf.name, exc)
         return pairs
@@ -1050,6 +1094,8 @@ class WatchpostEngine:
                 target_cwd = (
                     Path(channel.workspace_dir).expanduser() if channel.workspace_dir else self.config.workspace_dir
                 )
+                cur_ref = thread.backend_thread_ref
+                has_real_ref = bool(cur_ref) and not cur_ref.startswith("pending_")
                 if is_personal:
                     default_notifier = self.notifiers[0].name if self.notifiers else "imessage"
                     steer_prompt = build_personal_direct_prompt(
@@ -1061,10 +1107,20 @@ class WatchpostEngine:
                     )
                     steer_title = f"[direct] {channel.name}: {thread.title}"
                 else:
+                    prior_inbound = (
+                        [
+                            ev.raw_text.strip()
+                            for ev in self.store.list_thread_events(thread.id)
+                            if ev.kind == "inbound" and ev.raw_text.strip()
+                        ][-5:]
+                        if not has_real_ref
+                        else None
+                    )
                     steer_prompt = build_owner_steer_prompt(
                         owner_message,
                         approved_go=approved_go,
                         language=self.config.language,
+                        prior_inbound=prior_inbound,
                     )
                     steer_title = f"[{channel.adapter}] {channel.name}: {thread.title}"
                 active_thread = (
@@ -1399,6 +1455,16 @@ class WatchpostEngine:
         """Dispatch an owner command received from Telegram, iMessage, or another phone entrance."""
         is_zh = self.config.language.lower().startswith("zh")
         if action.kind == "help":
+            direct_hint_zh = (
+                "- 直接发文字/语音/图片会接续当前最新会话；发 /new 或 /reset 可开启独立新对话，左滑回复或 #N 可切换历史会话"
+                if self.config.direct_reply_mode == "latest_thread"
+                else "- 直接发文字/语音/图片即可对话；回复通知气泡可追问对应工作会话"
+            )
+            direct_hint_en = (
+                "- direct text/voice/image: replies to the latest thread in chat; send /new or /reset for a fresh standalone chat, or swipe-reply / #N to switch threads"
+                if self.config.direct_reply_mode == "latest_thread"
+                else "- direct text/voice/image: chat directly; reply to an alert bubble to steer that work thread"
+            )
             msg = (
                 "Watchpost 指令说明：\n"
                 "- status / 状态：查看运行状态与待确认会话\n"
@@ -1410,7 +1476,7 @@ class WatchpostEngine:
                 "- skip / 忽略（或 #N skip / 左滑回复 忽略）：清除待确认（go）标记但不执行\n"
                 "- /new [内容]：开启新会话\n"
                 "- /reset：清空当前对话上下文\n"
-                "- 直接发文字/语音/图片即可对话；回复通知气泡可追问对应工作会话"
+                f"{direct_hint_zh}"
                 if is_zh
                 else "Watchpost commands:\n"
                 "- status: view running status & pending approvals\n"
@@ -1422,7 +1488,7 @@ class WatchpostEngine:
                 "- skip / dismiss (or #N skip): clear pending go without executing\n"
                 "- /new [text]: start a fresh conversation\n"
                 "- /reset: clear current conversation context\n"
-                "- direct text/voice/image: chat directly; reply to an alert bubble to steer that work thread"
+                f"{direct_hint_en}"
             )
             await self._send_owner_reply(action.notifier, msg)
             return None
@@ -1525,6 +1591,7 @@ class WatchpostEngine:
         if action.kind == "reset_personal":
             self.store.set_kv("personal_direct_active_thread_id", "")
             self.store.set_kv("personal_direct_reset_at", time.time())
+            self._clear_active_owner_thread(action.notifier)
             await self._send_owner_reply(
                 action.notifier,
                 "已清空当前对话上下文，下条消息将开启新会话。"
@@ -1536,6 +1603,7 @@ class WatchpostEngine:
         if action.kind == "new_personal":
             self.store.set_kv("personal_direct_active_thread_id", "")
             self.store.set_kv("personal_direct_reset_at", time.time())
+            self._clear_active_owner_thread(action.notifier)
             formatted = await self._format_owner_action_message(action)
             if not formatted:
                 await self._send_owner_reply(
@@ -1638,6 +1706,13 @@ class WatchpostEngine:
                 ),
             )
             return updated
+
+        if (
+            not target_id
+            and action.kind == "steer"
+            and self.config.direct_reply_mode == "latest_thread"
+        ):
+            target_id = self._resolve_active_owner_thread(action.notifier)
 
         if not target_id and action.kind == "steer":
             if self.config.personal_workspace_dir is not None:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -182,6 +182,8 @@ class EngineConfig(BaseModel):
     max_concurrent_turns: int = 3
     personal_workspace_dir: Path | None = None
     personal_session_ttl_s: int = 3600
+    direct_reply_mode: Literal["personal_direct", "latest_thread"] = "personal_direct"
+    direct_reply_ttl_s: int = 86400
     ack_on_receive: bool = True
     quiet_hours: QuietHoursConfig = Field(default_factory=QuietHoursConfig)
     cross_channel_window_s: int = 7200

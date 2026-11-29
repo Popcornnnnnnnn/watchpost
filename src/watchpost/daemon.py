@@ -82,6 +82,17 @@ def _find_antigravity_bin(bin_name: str) -> str | None:
     return None
 
 
+def _resolve_antigravity_cli_bin(configured_bin: str) -> str:
+    raw = configured_bin.strip()
+    if raw and Path(raw).name != "agentapi":
+        return _find_antigravity_bin(raw) or raw
+    for cand in ("antigravity", "agy"):
+        found = _find_antigravity_bin(cand)
+        if found:
+            return found
+    return "antigravity"
+
+
 def _build_single_backend(
     preset: str,
     cfg: WatchpostConfig,
@@ -99,6 +110,25 @@ def _build_single_backend(
             model=cfg.backend.antigravity_model,
             profile=cfg.backend.antigravity_profile,
             timeout_s=timeout_s,
+        )
+    if preset == "antigravity_cli":
+        resolved_bin = _resolve_antigravity_cli_bin(cfg.backend.antigravity_bin)
+        start_cmd = (
+            cfg.backend.start_cmd
+            if (use_custom_cmd and cfg.backend.start_cmd)
+            else [resolved_bin, "--output-format", "json", "-p"]
+        )
+        steer_cmd = (
+            cfg.backend.steer_cmd
+            if (use_custom_cmd and cfg.backend.steer_cmd)
+            else [resolved_bin, "--output-format", "json", "--resume", "{ref}", "-p"]
+        )
+        return CLIAgentBackend(
+            "antigravity_cli",
+            start_cmd=start_cmd,
+            steer_cmd=steer_cmd,
+            timeout_s=timeout_s,
+            model=cfg.backend.antigravity_model,
         )
     start_cmd = cfg.backend.start_cmd or None if use_custom_cmd else None
     steer_cmd = cfg.backend.steer_cmd or None if use_custom_cmd else None
@@ -337,6 +367,8 @@ def build_engine_from_config(
             max_debounce_s=cfg.max_debounce_s,
             personal_workspace_dir=personal_ws,
             personal_session_ttl_s=personal_ttl_s,
+            direct_reply_mode=cfg.direct_reply_mode,
+            direct_reply_ttl_s=cfg.direct_reply_ttl_s,
             ack_on_receive=ack_on_receive,
             quiet_hours=cfg.quiet_hours,
             cross_channel_window_s=cfg.cross_channel_window_s,
@@ -399,6 +431,8 @@ class WatchpostDaemon:
                 media_retention_days=self.engine.config.media_retention_days,
                 personal_workspace_dir=personal_ws,
                 personal_session_ttl_s=personal_ttl_s,
+                direct_reply_mode=new_cfg.direct_reply_mode,
+                direct_reply_ttl_s=new_cfg.direct_reply_ttl_s,
                 ack_on_receive=ack_on_receive,
                 quiet_hours=new_cfg.quiet_hours,
                 cross_channel_window_s=new_cfg.cross_channel_window_s,
@@ -747,6 +781,14 @@ def _check_backend_binary(
 ) -> dict[str, Any]:
     if preset == "mock":
         return {"ok": True, "detail": "mock (offline testing)"}
+    if preset == "antigravity_cli":
+        raw_bin = cfg.backend.antigravity_bin.strip()
+        candidates = [raw_bin] if (raw_bin and Path(raw_bin).name != "agentapi") else ["antigravity", "agy"]
+        found = next((p for c in candidates if (p := _find_antigravity_bin(c))), None)
+        return {
+            "ok": bool(found),
+            "detail": f"antigravity_cli ({found or f'{candidates[0]} not found on PATH'})",
+        }
     if preset == "antigravity":
         found = _find_antigravity_bin(cfg.backend.antigravity_bin)
         hooks_file = _antigravity_hooks_file()
@@ -757,9 +799,14 @@ def _check_backend_binary(
             except OSError:
                 hook_wired = False
         hook_note = "stop_hook=registered" if hook_wired else "stop_hook=not_yet_wired"
+        ls_note = (
+            ""
+            if os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+            else ", ls_addr=unset_in_shell (requires Antigravity Desktop sidecar; use antigravity_cli for standalone daemon)"
+        )
         return {
             "ok": bool(found),
-            "detail": f"antigravity ({found or f'{cfg.backend.antigravity_bin} not found'}, {hook_note})",
+            "detail": f"antigravity ({found or f'{cfg.backend.antigravity_bin} not found'}, {hook_note}{ls_note})",
         }
     cmd0 = (
         cfg.backend.start_cmd[0]
