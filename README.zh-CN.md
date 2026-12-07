@@ -15,6 +15,14 @@
 
 ![Watchpost 概览](site/assets/og-watchpost.png)
 
+## 让 AI Agent 帮你安装
+
+不用手动折腾机器人配对、`.env` 凭据和后台守护进程——直接把下面这段话发给 **Claude Code、Codex、Cursor 或任意编程 Agent**：
+
+```text
+帮我安装并配置 https://github.com/Popcornnnnnnnn/watchpost。按仓库里的 README.zh-CN.md 执行：通过 uv 或 pipx 安装 watchpost-agent，引导我配对手机通知入口（如 Telegram）并注册第一个监听频道，安装后台自启服务，最后跑通 `watchpost doctor --live` 验证。
+```
+
 ## 工作原理
 
 ```mermaid
@@ -42,6 +50,9 @@ flowchart LR
 - **加固的控制 API 与隔离的 `webhook_port`：** `--api-port 8787` 上的本地控制路由强制校验 `0o600` Bearer 令牌（`~/.local/share/watchpost/api.token`）、回环 `Host` 白名单并拦截浏览器 `Origin`。如需暴露公网反向隧道，可单独开启 `webhook_port`（例如 `8788`），使 `/api/*` 控制路由始终仅限本地访问。
 - **10 种原生集成 + 进程外插件 SDK：** 内置支持 **飞书 / Lark**、**Slack**、**Discord**、**Telegram**（出站与共享中心入站）、**钉钉**、**企业微信**、**macOS iMessage**、**ntfy**、**Bark** 与 **Pushover**，并附带洁净室编写的 WhatsApp stdio SDK 模板（[`examples/whatsapp_plugin_template.py`](https://github.com/Popcornnnnnnnn/watchpost/blob/main/examples/whatsapp_plugin_template.py)）。
 - **后台服务与可靠性控制：** 单实例 `watchpost.lock`、按令牌隔离的 Telegram 轮询（带 `409`/`429` 退避）、日志与 HTTP 错误中的密钥脱敏、定期媒体文件清理，以及 `watchpost service install|status|uninstall`（`launchd` / `systemd --user`）。
+
+<details>
+<summary><strong>手动安装步骤、CLI 命令与插件 SDK 参考（供 Agent 或手动排查参考）</strong></summary>
 
 ## 快速开始（5 分钟上手）
 
@@ -136,6 +147,8 @@ uv run pytest -q
 ```
 
 > 打开 `sandbox-ui`（`http://127.0.0.1:8799`）可在左侧以外部同事身份发消息，在右侧以你的手机身份回复或批准 `"go"`。
+
+</details>
 
 ## 架构、许可证与路线图
 

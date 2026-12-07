@@ -15,6 +15,14 @@ Watches selected chat channels, runs local triage + your coding agent (`Antigrav
 
 ![Watchpost overview](site/assets/og-watchpost.png)
 
+## Install with your AI agent
+
+Skip manual bot setup, `.env` wiring, and daemon flags — send this to **Claude Code, Codex, Cursor, or any coding agent**:
+
+```text
+Install and set up https://github.com/Popcornnnnnnnn/watchpost on my machine. Follow its README: install watchpost-agent via uv or pipx, help me pair my notification channel (e.g. Telegram) and enroll my first chat channel, install the background service, and verify everything passes `watchpost doctor --live`.
+```
+
 ## How It Works
 
 ```mermaid
@@ -42,6 +50,9 @@ flowchart LR
 - **Hardened Control API & Isolated `webhook_port`:** Local control routes on `--api-port 8787` enforce a `0o600` Bearer token (`~/.local/share/watchpost/api.token`), loopback `Host` allowlist, and browser `Origin` blocking. Expose an optional separate `webhook_port` (e.g., `8788`) for public reverse tunnels so `/api/*` control routes stay local-only.
 - **10 Native Integrations + Out-of-Process Plugin SDK:** Built-in support for **Feishu / Lark**, **Slack**, **Discord**, **Telegram** (outbound + shared-hub inbound), **DingTalk**, **WeCom (企业微信)**, **macOS iMessage**, **ntfy**, **Bark**, and **Pushover**, plus a clean-room WhatsApp stdio SDK template ([`examples/whatsapp_plugin_template.py`](https://github.com/Popcornnnnnnnn/watchpost/blob/main/examples/whatsapp_plugin_template.py)).
 - **Background Service & Reliability Controls:** Single-instance `watchpost.lock`, token-scoped Telegram polling with `409`/`429` backoff, secret redaction across logs/HTTP errors, periodic media pruning, and `watchpost service install|status|uninstall` (`launchd` / `systemd --user`).
+
+<details>
+<summary><strong>Manual setup, CLI commands &amp; Plugin SDK reference (for agents or manual install)</strong></summary>
 
 ## Quickstart (5-Minute Onboarding)
 
@@ -136,6 +147,8 @@ uv run pytest -q
 ```
 
 > Use `sandbox-ui` (`http://127.0.0.1:8799`) to chat on the left as an outside colleague and reply/approve `"go"` on the right as your phone.
+
+</details>
 
 ## Architecture, License & Roadmap
 
