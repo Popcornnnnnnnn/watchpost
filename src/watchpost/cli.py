@@ -475,6 +475,10 @@ def _handle_channels(args: argparse.Namespace) -> int:
             chat_type=ChatType(args.chat_type),
             trigger_mode=TriggerMode(args.trigger),
             autonomy_mode=AutonomyMode(args.autonomy),
+            topic_scope=args.topic_scope,
+            allowed_senders=args.allowed_sender,
+            qa_action=args.qa_action,
+            worker_privilege=args.worker_privilege,
             persona_text=args.persona,
             whisper_prompt=args.whisper_prompt,
             workspace_dir=args.workspace,
@@ -720,6 +724,11 @@ def main(argv: list[str] | None = None) -> int:
     p_doc.add_argument("--live", action="store_true", help="Also verify live Telegram Bot API connectivity")
     p_doc.add_argument("--json", action="store_true", help="Print JSON output")
 
+    observe = sub.add_parser("observe", help="Inspect shadow admission decisions")
+    recent = observe.add_subparsers(dest="observe_cmd", required=True).add_parser("list")
+    recent.add_argument("--config", default="")
+    recent.add_argument("--limit", type=int, default=50)
+
     p_ch = sub.add_parser("channels", help="Inspect, discover, enroll, or remove monitored channels")
     ch_sub = p_ch.add_subparsers(dest="channels_cmd", required=True)
 
@@ -739,12 +748,16 @@ def main(argv: list[str] | None = None) -> int:
     p_ch_add.add_argument("--chat-id", required=True)
     p_ch_add.add_argument("--name", required=True)
     p_ch_add.add_argument("--chat-type", default="group", choices=["p2p", "group"])
-    p_ch_add.add_argument("--trigger", default="mention_owner", choices=["all", "mention_owner"])
+    p_ch_add.add_argument("--trigger", default="mention_owner", choices=[mode.value for mode in TriggerMode])
     p_ch_add.add_argument(
         "--autonomy",
         default="diagnose_only",
-        choices=["assistant_only", "diagnose_only", "auto_fix"],
+        choices=[mode.value for mode in AutonomyMode],
     )
+    p_ch_add.add_argument("--topic-scope", default="")
+    p_ch_add.add_argument("--allowed-sender", action="append", default=[])
+    p_ch_add.add_argument("--qa-action", choices=["ignore", "read_only"], default="ignore")
+    p_ch_add.add_argument("--worker-privilege", choices=["standard", "high"])
     p_ch_add.add_argument("--persona", default="")
     p_ch_add.add_argument("--whisper-prompt", default="")
     p_ch_add.add_argument("--workspace", default="", help="Optional per-channel workspace directory")
@@ -936,6 +949,11 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  [{mark}] {name}: {info['detail']}")
             print(f"  Channels enrolled: {len(report['channels'])}")
         return 0 if report["ok"] else 1
+
+    if args.command == "observe":
+        store = WatchpostStore(load_config(args.config or default_config_path()).db_path)
+        print(json.dumps(store.list_observations(limit=args.limit), ensure_ascii=False, indent=2))
+        return 0
 
     if args.command == "channels":
         return _handle_channels(args)

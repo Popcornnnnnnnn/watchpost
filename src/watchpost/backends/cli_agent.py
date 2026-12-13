@@ -74,10 +74,12 @@ class CLIAgentBackend:
 
     @staticmethod
     def _resolve_write_allowed(channel: ChannelConfig | None, *, approved_go: bool = False) -> bool:
+        if channel and channel.autonomy_mode == AutonomyMode.observe:
+            return False
         if approved_go:
             return True
         if channel is not None:
-            return channel.autonomy_mode == AutonomyMode.auto_fix
+            return channel.autonomy_mode.writable
         return False
 
     def _apply_preset_flags(
@@ -88,9 +90,27 @@ class CLIAgentBackend:
         channel: ChannelConfig | None,
         approved_go: bool,
         model: str = "",
+        cwd: Path | None = None,
     ) -> list[str]:
         out = list(cmd)
         write_allowed = self._resolve_write_allowed(channel, approved_go=approved_go)
+
+        high = bool(
+            write_allowed and channel and channel.high_privilege
+            and cwd and channel._isolated_cwd == cwd.resolve()
+        )
+        # A preset command may customize the executable and model, but cannot
+        # preselect permissions and bypass the host's per-turn decision.
+        reserved = {
+            "codex": {"-s", "--sandbox", "--yolo", "--dangerously-bypass-approvals-and-sandbox", "--full-auto"},
+            "claude_code": {"--permission-mode", "--dangerously-skip-permissions"},
+            "gemini_cli": {"--approval-mode", "--yolo", "-y"},
+            "antigravity_cli": {"--sandbox"},
+        }.get(self.name, set())
+        if any(arg.split("=", 1)[0] in reserved or (
+            self.name == "codex" and ("sandbox_mode" in arg or arg.startswith("-s"))
+        ) for arg in out[1:]):
+            raise ValueError("Preset permissions are managed by Watchpost")
 
         if self.name == "antigravity_cli":
             flags: list[str] = []
@@ -113,60 +133,26 @@ class CLIAgentBackend:
             return out
 
         if self.name == "codex":
-            if not write_allowed:
-                mode = "read-only"
-            elif approved_go:
-                mode = (
-                    self._sandbox_mode
-                    if self._sandbox_mode in {"workspace-write", "danger-full-access"}
-                    else "workspace-write"
-                )
-            else:
-                mode = self._sandbox_mode or "workspace-write"
+            mode = "read-only"
+            if high:
+                mode = "danger-full-access"
+            elif write_allowed and (approved_go or self._sandbox_mode != "read-only"):
+                mode = "workspace-write"
             if not is_steer:
-                if "--sandbox" not in out and "-s" not in out:
-                    out.extend(["--sandbox", mode])
-            else:
-                has_sandbox_cfg = (
-                    "--sandbox" in out
-                    or "-s" in out
-                    or any("sandbox_mode" in p for p in out)
-                )
-                if not has_sandbox_cfg:
-                    cfg_flags = ["-c", f'sandbox_mode="{mode}"']
-                    if "resume" in out:
-                        idx = out.index("resume") + 1
-                        out = [*out[:idx], *cfg_flags, *out[idx:]]
-                    elif out:
-                        out = [*out[:-1], *cfg_flags, out[-1]]
-                    else:
-                        out.extend(cfg_flags)
-            return out
+                return [*out, "--sandbox", mode]
+            idx = out.index("resume") + 1 if "resume" in out else max(0, len(out) - 1)
+            return [*out[:idx], "-c", f'sandbox_mode="{mode}"', *out[idx:]]
 
         if self.name == "claude_code":
-            if "--permission-mode" not in out:
-                perm = "acceptEdits" if write_allowed else "plan"
-                flags = ["--permission-mode", perm]
-                if "-p" in out:
-                    idx = out.index("-p")
-                    out = [*out[:idx], *flags, *out[idx:]]
-                else:
-                    out.extend(flags)
+            perm = "bypassPermissions" if high else "acceptEdits" if write_allowed else "plan"
+            flags = ["--permission-mode", perm]
+        elif self.name == "gemini_cli":
+            approval = "yolo" if high else "auto_edit" if write_allowed else "plan"
+            flags = ["--approval-mode", approval]
+        else:
             return out
-
-        if self.name == "gemini_cli":
-            has_approval = "--approval-mode" in out or any(p.startswith("--approval-mode=") for p in out)
-            if not has_approval:
-                approval = "auto_edit" if write_allowed else "plan"
-                flags = ["--approval-mode", approval]
-                if "-p" in out:
-                    idx = out.index("-p")
-                    out = [*out[:idx], *flags, *out[idx:]]
-                else:
-                    out.extend(flags)
-            return out
-
-        return out
+        idx = out.index("-p") if "-p" in out else len(out)
+        return [*out[:idx], *flags, *out[idx:]]
 
     async def start_thread(
         self,
@@ -181,6 +167,7 @@ class CLIAgentBackend:
         cmd = self._apply_preset_flags(
             self._start_cmd,
             is_steer=False,
+            cwd=cwd,
             channel=channel,
             approved_go=False,
             model=model,
@@ -210,6 +197,7 @@ class CLIAgentBackend:
         cmd = self._apply_preset_flags(
             formatted,
             is_steer=True,
+            cwd=cwd,
             channel=channel,
             approved_go=approved_go,
             model="",
@@ -227,6 +215,7 @@ class CLIAgentBackend:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             cwd=str(cwd),
+            env={k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "WATCHPOST_ASSESSOR_"))},
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,

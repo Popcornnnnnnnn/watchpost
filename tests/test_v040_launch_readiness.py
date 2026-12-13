@@ -173,7 +173,7 @@ def test_api_auth_csrf_host_approve_409_and_webhook_isolation(tmp_path: Path) ->
         assert mode & 0o077 == 0
     with store._connect() as conn:  # noqa: SLF001
         ver = conn.execute("PRAGMA user_version").fetchone()[0]
-        assert ver == 2
+        assert ver == WatchpostStore.CURRENT_SCHEMA_VERSION == 3
 
     client = TestClient(app)
     assert client.get("/healthz").status_code == 200

@@ -40,6 +40,7 @@ Issues = "https://github.com/Popcornnnnnnnn/watchpost/issues"
 
 [project.optional-dependencies]
 dev = [
+  "httpx2>=2.18.1",
   "pytest>=8.3,<9.0",
 ]
 

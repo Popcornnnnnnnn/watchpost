@@ -6,7 +6,7 @@ import inspect
 import logging
 from pathlib import Path
 
-from watchpost.models import AgentResult, AutonomyMode, ChannelConfig
+from watchpost.models import AgentResult, ChannelConfig
 from watchpost.ports import AgentBackend
 
 logger = logging.getLogger("watchpost.backends.fallback")
@@ -46,9 +46,9 @@ class FallbackBackend:
         except Exception as exc:
             err_msg = str(exc)
 
-        if channel is not None and channel.autonomy_mode == AutonomyMode.auto_fix:
+        if channel is not None and channel.autonomy_mode.writable:
             logger.warning(
-                "Primary backend %s failed on auto_fix channel (%s); refusing automatic backup failover to avoid duplicate writes",
+                "Primary backend %s failed on writable channel (%s); refusing automatic backup failover to avoid duplicate writes",
                 self.primary.name,
                 err_msg,
             )
@@ -120,7 +120,7 @@ class FallbackBackend:
         if target is self.backup:
             return AgentResult(raw_text=err_msg, error=err_msg)
 
-        if approved_go or (channel is not None and channel.autonomy_mode == AutonomyMode.auto_fix):
+        if approved_go or (channel is not None and channel.autonomy_mode.writable):
             logger.warning(
                 "Primary backend %s steer failed on writable turn (%s); refusing automatic backup failover to avoid duplicate writes",
                 self.primary.name,

@@ -54,6 +54,22 @@ CREATE TABLE IF NOT EXISTS channels (
     updated_at REAL NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS observations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    sender_id TEXT NOT NULL,
+    sender_name TEXT NOT NULL,
+    candidate TEXT NOT NULL,
+    category TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    would_trigger INTEGER NOT NULL,
+    policy_json TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    UNIQUE(channel_id, message_id)
+);
+CREATE INDEX IF NOT EXISTS idx_observe_time ON observations(created_at DESC);
+
 CREATE TABLE IF NOT EXISTS messages (
     id TEXT PRIMARY KEY,
     channel_id TEXT NOT NULL,
@@ -176,6 +192,7 @@ def _row_to_channel(row: sqlite3.Row) -> ChannelConfig:
         cursor_ms=int(row["cursor_ms"]),
         workspace_dir=str(ws_dir or ""),
         enabled=bool(row["enabled"]),
+        **json.loads(row["policy_json"]),
     )
 
 
@@ -215,6 +232,7 @@ def _row_to_thread(row: sqlite3.Row) -> ThreadRecord:
         sender_name=row["sender_name"],
         title=row["title"],
         status=ThreadStatus(row["status"]),
+        admission_key=row["admission_key"],
         root_msg_id=row["root_msg_id"],
         message_ids=list(json.loads(row["message_ids_json"] or "[]")),
         triage_mode=TriageMode(row["triage_mode"]),
@@ -227,7 +245,7 @@ def _row_to_thread(row: sqlite3.Row) -> ThreadRecord:
 class WatchpostStore:
     """Thread-safe SQLite WAL persistence backend."""
 
-    CURRENT_SCHEMA_VERSION = 2
+    CURRENT_SCHEMA_VERSION = 3
 
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path).expanduser()
@@ -247,8 +265,12 @@ class WatchpostStore:
                 if "workspace_dir" not in cols:
                     conn.execute("ALTER TABLE channels ADD COLUMN workspace_dir TEXT NOT NULL DEFAULT ''")
                 conn.execute("PRAGMA user_version = 1")
-            if ver < 2:
-                conn.execute("PRAGMA user_version = 2")
+            if ver < 3:
+                conn.execute("BEGIN IMMEDIATE")
+                if conn.execute("PRAGMA user_version").fetchone()[0] < 3:
+                    conn.execute("ALTER TABLE channels ADD COLUMN policy_json TEXT NOT NULL DEFAULT '{}'")
+                    conn.execute("ALTER TABLE threads ADD COLUMN admission_key TEXT NOT NULL DEFAULT ''")
+                    conn.execute("PRAGMA user_version = 3")
         self._tighten_db_permissions()
 
     def _tighten_db_permissions(self) -> None:
@@ -289,14 +311,15 @@ class WatchpostStore:
                     id, adapter, external_chat_id, name, chat_type, trigger_mode, autonomy_mode,
                     ignore_bots, persona_text, whisper_prompt, same_sender_window_s, handoff_window_s,
                     background_window_s, group_sender_ttl_s, group_reply_ttl_s, session_ttl_s,
-                    max_catchup_age_s, cursor_pos, cursor_ms, workspace_dir, enabled, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    max_catchup_age_s, cursor_pos, cursor_ms, workspace_dir, enabled, updated_at, policy_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     adapter=excluded.adapter,
                     external_chat_id=excluded.external_chat_id,
                     name=excluded.name,
                     chat_type=excluded.chat_type,
                     trigger_mode=excluded.trigger_mode,
+                    policy_json=excluded.policy_json,
                     autonomy_mode=excluded.autonomy_mode,
                     ignore_bots=excluded.ignore_bots,
                     persona_text=excluded.persona_text,
@@ -335,6 +358,9 @@ class WatchpostStore:
                     channel.workspace_dir,
                     int(channel.enabled),
                     now,
+                    channel.model_dump_json(include={
+                        "topic_scope", "allowed_senders", "qa_action", "worker_privilege", "merge_policy",
+                    }),
                 ),
             )
             row = conn.execute("SELECT * FROM channels WHERE id = ?", (channel.id,)).fetchone()
@@ -386,6 +412,41 @@ class WatchpostStore:
             conn.execute(f"UPDATE channels SET {', '.join(updates)} WHERE id = ?", params)
             row = conn.execute("SELECT * FROM channels WHERE id = ?", (channel_id,)).fetchone()
             return _row_to_channel(row) if row else None
+
+    def record_observation(
+        self, channel: ChannelConfig, msg: NormalizedMessage, category: str, reason: str, would_trigger: bool,
+    ) -> None:
+        candidate = "p2p" if channel.chat_type == ChatType.p2p else "mention" if msg.mentions_owner else "inferred"
+        with self._connect() as conn:
+            conn.execute(
+                """INSERT INTO observations
+                   (channel_id,message_id,sender_id,sender_name,candidate,category,reason,would_trigger,policy_json,created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(channel_id,message_id) DO NOTHING""",
+                (channel.id, msg.message_id, msg.sender_id, msg.sender_name, candidate, category, reason,
+                 int(would_trigger), json.dumps(channel.admission_policy(), ensure_ascii=False), time.time()),
+            )
+
+    def list_observations(self, *, limit: int = 50, since: float = 0, positives: bool = False) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """SELECT * FROM observations WHERE created_at >= ? AND would_trigger >= ?
+                   ORDER BY created_at DESC, id DESC LIMIT ?""",
+                (since, int(positives), max(1, min(500, limit))),
+            ).fetchall()
+        results = []
+        for row in rows:
+            item = dict(row)
+            item["policy"] = json.loads(item.pop("policy_json"))
+            item["would_trigger"] = bool(item["would_trigger"])
+            results.append(item)
+        return results
+
+    def observation_counts(self, since: float) -> tuple[int, int]:
+        with self._connect() as conn:
+            total, positives = conn.execute(
+                "SELECT count(*), coalesce(sum(would_trigger),0) FROM observations WHERE created_at >= ?", (since,)
+            ).fetchone()
+        return total, positives
 
     def advance_channel_cursor(self, channel_id: str, cursor_pos: int, cursor_ms: int) -> None:
         with self._connect() as conn:
@@ -479,8 +540,8 @@ class WatchpostStore:
                 """
                 INSERT INTO threads (
                     id, channel_id, backend, backend_thread_ref, sender_id, sender_name, title,
-                    status, root_msg_id, message_ids_json, triage_mode, pending_go, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    status, root_msg_id, message_ids_json, triage_mode, pending_go, created_at, updated_at, admission_key
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     backend_thread_ref = CASE
                         WHEN substr(excluded.backend_thread_ref, 1, 8) = 'pending_'
@@ -511,6 +572,7 @@ class WatchpostStore:
                     int(thread.pending_go),
                     created,
                     updated,
+                    thread.admission_key,
                 ),
             )
             row = conn.execute("SELECT * FROM threads WHERE id = ?", (thread.id,)).fetchone()

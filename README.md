@@ -28,7 +28,7 @@ flowchart LR
 ## Key Capabilities
 
 - **Draft-First 4-Mode Triage & Strict `"go"` Approval Gate:** Distinguishes quick Q&A/advice/FYIs from real bugs, diagnoses safely (`assistant_only`, `diagnose_only`, `auto_fix`), and requires explicit approval (`go` / `approve` / `执行` / `批准`, or `skip` to dismiss) while holding a pending proposal before touching code.
-- **Per-Channel CLI Sandbox Enforcement:** Enforces read-only/plan flags during diagnosis and only enables file-editing flags for verified `approved_go` turns or explicit `auto_fix` channels:
+- **Per-Channel CLI Sandbox Enforcement:** Enforces read-only/plan flags during diagnosis and only enables file-editing flags for verified `approved_go` turns or explicit `auto_fix` or `auto_merge` channels:
 
 | Backend | Read-Only (`assistant_only` / `diagnose_only`) | Writable (`approved_go` / `auto_fix`) | Timeout Cleanup |
 | --- | --- | --- | --- |
@@ -42,6 +42,31 @@ flowchart LR
 - **Hardened Control API & Isolated `webhook_port`:** Local control routes on `--api-port 8787` enforce a `0o600` Bearer token (`~/.local/share/watchpost/api.token`), loopback `Host` allowlist, and browser `Origin` blocking. Expose an optional separate `webhook_port` (e.g., `8788`) for public reverse tunnels so `/api/*` control routes stay local-only.
 - **10 Native Integrations + Out-of-Process Plugin SDK:** Built-in support for **Feishu / Lark**, **Slack**, **Discord**, **Telegram** (outbound + shared-hub inbound), **DingTalk**, **WeCom (企业微信)**, **macOS iMessage**, **ntfy**, **Bark**, and **Pushover**, plus a clean-room WhatsApp stdio SDK template ([`examples/whatsapp_plugin_template.py`](https://github.com/Popcornnnnnnnn/watchpost/blob/main/examples/whatsapp_plugin_template.py)).
 - **Background Service & Reliability Controls:** Single-instance `watchpost.lock`, token-scoped Telegram polling with `409`/`429` backoff, secret redaction across logs/HTTP errors, periodic media pruning, and `watchpost service install|status|uninstall` (`launchd` / `systemd --user`).
+
+## Strict admission and isolated fixes
+
+For Feishu groups or DMs, start with a channel like this in `config.json`. Replace the example IDs and workspace.
+
+```json
+{
+  "id": "swap", "name": "Station", "adapter": "feishu",
+  "external_chat_id": "oc_example", "chat_type": "group",
+  "trigger_mode": "inferred_issue", "autonomy_mode": "observe",
+  "topic_scope": "Battery swap station control faults and code changes",
+  "allowed_senders": ["ou_engineer"], "qa_action": "ignore",
+  "workspace_dir": "/path/to/station",
+  "merge_policy": {"target_branch": "main", "max_changed_lines": 150,
+                   "verify_cmd": ["uv", "run", "pytest", "-q"]}
+}
+```
+
+Set `WATCHPOST_ASSESSOR_BASE_URL` (including `/v1`), `WATCHPOST_ASSESSOR_MODEL` and, if needed, `WATCHPOST_ASSESSOR_API_KEY` in the daemon process environment. Strict admission sends eligible text to this endpoint, even without a mention. An empty sender list allows all eligible senders. Media-only messages, uncertain results and classifier failures never start workers. Use `qa_action: "read_only"` for separate question drafts.
+
+Both `observe` and `auto_merge` enforce strict admission. Inspect SQLite decisions with `watchpost observe list`, authenticated `GET /api/observe`, or the 12-hour summary in `/brief`. Observation skips coding agents and repo access. Keep `inferred_issue` when graduating to `diagnose_only` or `auto_fix`.
+
+Git writes after `go` or during automatic fixes use `watchpost/<thread_id>` under the database directory's `worktrees/` folder. Keep that directory outside the repo. Unmerged work stays available for review. `auto_merge` defaults to `worker_privilege: "high"` and local merging. Other modes default to standard privilege and require `merge_policy.enabled: true` for automatic integration. Worktrees isolate files only. High privilege can access the host. Use trusted workers and a separate OS sandbox for untrusted code.
+
+The host checks committed changes, `forbidden_paths` (default `.github`, `.env*`, `.gitmodules`), line count, conflicts and optional verification argv on a fresh merge candidate. Local merging needs a clean checkout of the target. Explicit `strategy: "gh_pr_merge"` pushes the worker branch to origin and uses an authenticated GitHub CLI. Review any pending PR before retrying a failed gate.
 
 ## Quickstart (5-Minute Onboarding)
 

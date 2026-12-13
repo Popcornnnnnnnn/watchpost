@@ -124,7 +124,7 @@ Read the incoming message(s), voice transcripts, and attached images first, then
 
     return f"""{triage}
 
-## Channel Autonomy Gate (`auto_fix`)
+## Channel Autonomy Gate (`{mode.value}`)
 1. Enter engineering mode ONLY if Mode 4 applies. Inspect attached media first.{group_note}
 2. **Local code & verification allowed:** Diagnose the bug, edit code locally, and run builds/tests end-to-end. Skip coding/builds for Modes 1–3.
 3. **WAIT FOR `"go"` BEFORE DEPLOY:** Do **NOT** deploy to production hosts, restart live services, or alter live runtime configs without explicit owner approval (`"go"`). When a local fix is ready to deploy, state the exact deploy action needed in `Needs Attention` / `需要注意`.
@@ -208,7 +208,7 @@ def build_new_thread_prompt(
     """Build the initial prompt for a newly triggered DM or group thread."""
     nonce = secrets.token_hex(6)
     is_group = channel.chat_type == ChatType.group or group_context is not None
-    addressee = batch[0].sender_name if batch else channel.name
+    addressee = "the sender" if channel.strict else batch[0].sender_name if batch else channel.name
     persona_block = (persona_text or channel.persona_text or "(No persona configured.)").strip()
     cross_lines = _cross_channel_block(cross_channel_memory, nonce=nonce)
 
@@ -227,7 +227,7 @@ def build_new_thread_prompt(
 
         return "\n".join(
             [
-                f"[Watchpost — Group @Mention in {channel.name} from {addressee}]",
+                f"[Watchpost — Group {'issue candidate' if channel.strict else '@Mention'} in {channel.name} from {addressee}]",
                 "",
                 "## Channel Persona",
                 persona_block,
@@ -301,7 +301,7 @@ def build_steer_prompt(
     """Wrap inbound follow-up messages into an active thread."""
     nonce = secrets.token_hex(6)
     is_group = channel.chat_type == ChatType.group or group_context is not None
-    addressee = batch[0].sender_name if batch else channel.name
+    addressee = "the sender" if channel.strict else batch[0].sender_name if batch else channel.name
     lookup = (
         group_context.all_lookup
         if group_context is not None
@@ -416,4 +416,16 @@ def build_personal_direct_prompt(
         "3. Do NOT use any Markdown formatting symbols (no **, *, `, #, link syntax, code blocks, or tables), and omit raw commit SHAs or PIDs.\n"
         "4. If an image path is attached, inspect it first via read_file.\n"
         "5. Never send any external chat messages; this is a direct owner chat so no external colleague draft reply is needed unless explicitly requested."
+    )
+
+def isolated_prompt(prompt: str, cwd: Path, *, merge_enabled: bool) -> str:
+    instruction = (
+        "Commit the intended changes and leave a clean working tree for host verification."
+        if merge_enabled else "Leave local changes here for owner inspection."
+    )
+    return (
+        f"{prompt}\n\n[Watchpost — Isolated execution]\n"
+        f"Work only in this linked checkout: {cwd}. {instruction} "
+        "Never switch branches, change other checkouts, merge, push, create PRs or deploy. "
+        "Only the host may integrate changes."
     )

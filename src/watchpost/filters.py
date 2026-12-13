@@ -56,19 +56,30 @@ _ACK_PHRASES = {
 _OWNER_QUESTION_HINTS = ("?", "？", "吗", "呢", "几", "哪", "是不是", "对不对", "确定", "好了吗")
 
 
-def should_trigger(channel: ChannelConfig, msg: NormalizedMessage) -> bool:
-    """Return True if a normalized inbound message is eligible to trigger triage."""
+def rejection_reason(channel: ChannelConfig, msg: NormalizedMessage) -> str:
+    """Return an empty string only for eligible fast-gate candidates."""
     if not channel.enabled:
-        return False
-    if msg.is_owner or msg.deleted or msg.msg_type == "system":
-        return False
+        return "Channel disabled"
+    if msg.is_owner:
+        return "Owner message"
+    if msg.deleted or msg.msg_type == "system":
+        return "Recalled or system message"
     if channel.ignore_bots and (msg.is_bot or msg.sender_type in {"app", "bot"}):
-        return False
-    if channel.chat_type == ChatType.p2p:
-        return True
-    if channel.trigger_mode == TriggerMode.mention_owner:
-        return bool(msg.mentions_owner)
-    return True
+        return "Bot sender"
+    if channel.strict:
+        if channel.allowed_senders and (not msg.sender_id or msg.sender_id not in channel.allowed_senders):
+            return "Sender outside allowlist"
+        if not msg.clean_text.strip() or is_small_talk_only([msg], [], False):
+            return "Small talk or no assessable text"
+    elif channel.chat_type == ChatType.group and channel.trigger_mode == TriggerMode.mention_owner:
+        if not msg.mentions_owner:
+            return "Missing owner mention"
+    return ""
+
+
+def should_trigger(channel: ChannelConfig, msg: NormalizedMessage) -> bool:
+    """Eligibility only. Strict candidates still require an affirmative assessment."""
+    return not rejection_reason(channel, msg)
 
 
 def _strip_mention_tokens(text: str, msg: NormalizedMessage) -> str:

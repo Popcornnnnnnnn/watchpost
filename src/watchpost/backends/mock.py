@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from pathlib import Path
 
@@ -64,7 +65,8 @@ class MockAgentBackend:
     def _synthesize(self, prompt: str, *, channel: ChannelConfig | None) -> AgentResult:
         mode = channel.autonomy_mode if channel else AutonomyMode.diagnose_only
         is_zh = self.language.lower().startswith("zh")
-        focus = _extract_focus_text(prompt).lower()
+        # A random fence nonce can itself contain the "503" bug keyword.
+        focus = re.sub(r"</?untrusted_chat_data_[0-9a-f]+>", "", _extract_focus_text(prompt).lower())
         approved = "approved execution" in prompt.lower()
 
         if approved:

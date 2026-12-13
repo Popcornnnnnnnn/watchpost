@@ -28,7 +28,7 @@ flowchart LR
 ## 核心能力
 
 - **草稿优先的四模式分诊与严格 `"go"` 审批门控：** 区分轻量问答/建议/知会与真实缺陷，安全地执行诊断（`assistant_only`、`diagnose_only`、`auto_fix`），并在持有待处理提案时要求显式批准（`go` / `approve` / `执行` / `批准`，或发送 `skip` 忽略）后才会修改代码。
-- **按频道强制执行 CLI 沙箱：** 在诊断阶段强制启用只读/规划参数，仅在经过核验的 `approved_go` 轮次或显式配置的 `auto_fix` 频道中开启文件编辑权限：
+- **按频道强制执行 CLI 沙箱：** 在诊断阶段强制启用只读/规划参数，仅在经过核验的 `approved_go` 轮次或显式配置的 `auto_fix` 或 `auto_merge` 频道中开启文件编辑权限：
 
 | 后端 | 只读模式（`assistant_only` / `diagnose_only`） | 可写模式（`approved_go` / `auto_fix`） | 超时清理 |
 | --- | --- | --- | --- |
@@ -42,6 +42,31 @@ flowchart LR
 - **加固的控制 API 与隔离的 `webhook_port`：** `--api-port 8787` 上的本地控制路由强制校验 `0o600` Bearer 令牌（`~/.local/share/watchpost/api.token`）、回环 `Host` 白名单并拦截浏览器 `Origin`。如需暴露公网反向隧道，可单独开启 `webhook_port`（例如 `8788`），使 `/api/*` 控制路由始终仅限本地访问。
 - **10 种原生集成 + 进程外插件 SDK：** 内置支持 **飞书 / Lark**、**Slack**、**Discord**、**Telegram**（出站与共享中心入站）、**钉钉**、**企业微信**、**macOS iMessage**、**ntfy**、**Bark** 与 **Pushover**，并附带洁净室编写的 WhatsApp stdio SDK 模板（[`examples/whatsapp_plugin_template.py`](https://github.com/Popcornnnnnnnn/watchpost/blob/main/examples/whatsapp_plugin_template.py)）。
 - **后台服务与可靠性控制：** 单实例 `watchpost.lock`、按令牌隔离的 Telegram 轮询（带 `409`/`429` 退避）、日志与 HTTP 错误中的密钥脱敏、定期媒体文件清理，以及 `watchpost service install|status|uninstall`（`launchd` / `systemd --user`）。
+
+## 严格筛选与隔离修复
+
+飞书群聊和私聊都可以先用 `observe`。把下面的频道加入 `config.json` 的 `channels`，替换示例 ID 和仓库路径。私聊将 `chat_type` 设为 `p2p`。
+
+```json
+{
+  "id": "swap", "name": "Station", "adapter": "feishu",
+  "external_chat_id": "oc_example", "chat_type": "group",
+  "trigger_mode": "inferred_issue", "autonomy_mode": "observe",
+  "topic_scope": "换电站站控故障与代码修改任务",
+  "allowed_senders": ["ou_engineer"], "qa_action": "ignore",
+  "workspace_dir": "/path/to/station",
+  "merge_policy": {"target_branch": "main", "max_changed_lines": 150,
+                   "verify_cmd": ["uv", "run", "pytest", "-q"]}
+}
+```
+
+在守护进程环境中设置 `WATCHPOST_ASSESSOR_BASE_URL`（含 `/v1`）、`WATCHPOST_ASSESSOR_MODEL` 和按需使用的 `WATCHPOST_ASSESSOR_API_KEY`。严格模式会把通过初筛的文本发给该服务，群聊无需 @。发送者列表为空时允许所有通过初筛的发送者。纯媒体、分类不确定或请求出错都不会触发执行。需要问答草稿时，设 `qa_action: "read_only"`，问答会单独走只读会话。
+
+`observe` 和 `auto_merge` 都会启用严格筛选。观察期只记录判定，不启动编码后端或访问仓库。用 `watchpost observe list`、需鉴权的 `GET /api/observe` 或 `/brief` 的 12 小时摘要复核。切换到 `diagnose_only` 或 `auto_fix` 时保留 `inferred_issue`。
+
+Git 项目收到 `go` 或自动修复时，每个线程在数据库旁的 `worktrees/` 下使用独立的 `watchpost/<thread_id>` 分支。数据库应放在仓库外。未合并的修改保留供检查。`auto_merge` 默认使用 `worker_privilege: "high"` 和本地合并。其他模式默认标准权限，需显式设置 `merge_policy.enabled: true` 才会在写入后自动合并。工作树只隔离工作文件，高权限进程仍能访问宿主机。仅使用可信后端，运行不可信代码时另设系统级沙箱。
+
+宿主检查提交、禁改路径 `forbidden_paths`（默认 `.github`、`.env*`、`.gitmodules`）、变更行数和冲突，并在临时合并结果上执行可选的验证命令参数列表。本地合并要求当前检出目标分支且目录干净。显式选择 `strategy: "gh_pr_merge"` 会向 origin 推送工作分支并使用已登录的 GitHub CLI。失败后先核对已有 PR，再决定是否重试。
 
 ## 快速开始（5 分钟上手）
 

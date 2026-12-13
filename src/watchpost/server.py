@@ -219,6 +219,7 @@ def create_app(
                 "/api/reload",
                 "/api/quiet",
                 "/api/brief",
+                "/api/observe",
                 "/api/simulate/run",
                 "/api/webhooks/dingtalk",
                 "/api/webhooks/wecom",
@@ -314,6 +315,10 @@ def create_app(
     async def send_brief_endpoint() -> dict[str, Any]:
         return await active_engine.send_briefing()
 
+    @app.get("/api/observe")
+    async def list_observations(limit: int = 50) -> list[dict[str, Any]]:
+        return store.list_observations(limit=limit)
+
     @app.get("/api/threads")
     async def list_threads() -> list[dict[str, Any]]:
         threads = store.list_threads(limit=50)
@@ -344,6 +349,8 @@ def create_app(
             updated = await active_engine.steer_from_owner(thread_id, body.message, approved_go=False)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         data = updated.model_dump(mode="json")
         data["events"] = [e.model_dump(mode="json") for e in store.list_thread_events(thread_id)]
         return data

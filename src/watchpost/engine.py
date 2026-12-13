@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
+import json
 import logging
 import re
 import time
@@ -14,11 +16,14 @@ from pathlib import Path
 from typing import Any, AsyncIterator
 
 from watchpost.adapters.simulator import SimulatorAdapter, default_demo_channels
+from watchpost.assessor import Assessor, OpenAIAssessor, Verdict
 from watchpost.bubbles import format_completion_bubbles, strip_markdown
 from watchpost.context import assemble_group_context, match_group_thread
 from watchpost.debouncer import BurstDebouncer
-from watchpost.filters import is_small_talk_only, should_trigger
+from watchpost.filters import is_small_talk_only, rejection_reason
+from watchpost.merge_gate import merge
 from watchpost.models import (
+    AgentResult,
     AutonomyMode,
     ChannelConfig,
     ChatType,
@@ -39,9 +44,11 @@ from watchpost.prompts import (
     build_owner_steer_prompt,
     build_personal_direct_prompt,
     build_steer_prompt,
+    isolated_prompt,
 )
 from watchpost.security import redact_secrets
 from watchpost.store import WatchpostStore
+from watchpost.worktree import GateError, git, prepare
 
 logger = logging.getLogger("watchpost.engine")
 
@@ -105,9 +112,12 @@ class WatchpostEngine:
         media_processor: MediaProcessor | None = None,
         media_dir: Path | None = None,
         background_owner_actions: bool = False,
+        assessor: Assessor | None = None,
     ) -> None:
         self.store = store
         self.backend = backend
+        self.assessor = assessor or OpenAIAssessor()
+        self._assessment_slots = asyncio.Semaphore(4)
         self.config = config or EngineConfig()
         self.adapters: dict[str, ChannelAdapter] = dict(adapters or {})
         self.notifiers: list[NotifierAdapter] = list(notifiers or [])
@@ -144,6 +154,83 @@ class WatchpostEngine:
         async with lock_cm:
             async with self._turn_semaphore:
                 yield
+
+    def _check_turn_policy(self, channel: ChannelConfig, thread: ThreadRecord) -> None:
+        current = self.store.get_channel(channel.id)
+        if not current or (not current.enabled and current.adapter != "owner_direct") or current.autonomy_mode == AutonomyMode.observe:
+            raise GateError("Channel is inactive or observing")
+        if thread.admission_key.startswith("qa:"):
+            current = self._draft_channel(current)
+        if current.admission_policy() != channel.admission_policy():
+            raise GateError("Channel policy changed while turn was queued")
+
+    async def _execute_turn(
+        self,
+        channel: ChannelConfig,
+        thread: ThreadRecord,
+        cwd: Path,
+        title: str,
+        prompt: str,
+        ref: str,
+        *,
+        approved_go: bool = False,
+        personal: bool = False,
+    ) -> tuple[str, AgentResult, str]:
+        writable = personal or approved_go or channel.autonomy_mode.writable
+        tree = None
+        report = ""
+        try:
+            self._check_turn_policy(channel, thread)
+            worker = channel
+            if writable and not personal:
+                tree = await prepare(
+                    cwd, self.store.db_path.parent, channel.id, thread.id,
+                    target=channel.merge_policy.target_branch if channel.merge_enabled else "",
+                )
+                if tree:
+                    cwd = tree.cwd
+                    prompt = isolated_prompt(prompt, cwd, merge_enabled=channel.merge_enabled)
+                    worker = channel.model_copy(update={"workspace_dir": str(cwd)})
+                    worker._isolated_cwd = cwd
+                elif channel.high_privilege or channel.merge_enabled:
+                    raise GateError("High privilege and merge require an isolated Git checkout")
+            async with self._acquire_turn(cwd, write_lock=writable):
+                self._check_turn_policy(channel, thread)
+                if ref:
+                    result = await self._invoke_steer_thread(
+                        ref, title, prompt, cwd=cwd, channel=worker, approved_go=approved_go,
+                    )
+                else:
+                    if approved_go and not worker.autonomy_mode.writable:
+                        worker = worker.model_copy(update={"autonomy_mode": AutonomyMode.auto_fix})
+                    ref, result = await self.backend.start_thread(title, prompt, cwd=cwd, channel=worker)
+            if tree and not result.error:
+                if channel.merge_enabled:
+                    # Release the turn permit before waiting for the shared target.
+                    async with self._acquire_turn(tree.repo, write_lock=True):
+                        self._check_turn_policy(channel, thread)
+                        receipt, head = await merge(
+                            tree, channel.merge_policy, check_policy=lambda: self._check_turn_policy(channel, thread),
+                        )
+                        report = f"Merged {tree.branch} → {channel.merge_policy.target_branch} · {receipt}"
+                        self.store.add_thread_event(ThreadEvent(thread_id=thread.id, kind="merge", raw_text=receipt))
+                        await tree.remove(head)
+                else:
+                    head = await tree.check()
+                    if head == await git(tree.repo, "rev-parse", "HEAD") and not await git(tree.path, "status", "--porcelain"):
+                        await tree.remove(head)
+                    else:
+                        report = f"Review {tree.branch} · {tree.path}"
+            if tree and result.error:
+                report = f"Retained {tree.branch} · {tree.path}"
+        except GateError as exc:
+            if report:
+                report += f" · Cleanup failed: {exc}"
+            else:
+                reason = f"Execution blocked: {exc}"
+                result = AgentResult(raw_text=reason, error=reason)
+                report = f"Retained {tree.branch} · {tree.path}" if tree else ""
+        return ref, result, report
 
     async def _invoke_steer_thread(
         self,
@@ -548,13 +635,13 @@ class WatchpostEngine:
         raw_queue = self.store.get_kv("quiet_digest_queue", [])
         queue = [x for x in raw_queue if isinstance(x, dict)] if isinstance(raw_queue, list) else []
 
+        recent_items: list[dict[str, Any]] = []
         if queue:
             self.store.set_kv("quiet_digest_queue", [])
             bubbles = self.format_briefing_bubbles(queue, is_quiet_flush=True)
             queued_flushed = len(queue)
         else:
             cutoff = now - 43200.0
-            recent_items: list[dict[str, Any]] = []
             for th in self.store.list_threads(limit=30):
                 if th.updated_at < cutoff:
                     continue
@@ -598,6 +685,19 @@ class WatchpostEngine:
                     else "No new channel activity in the last 12 hours."
                 ]
 
+        total, positives = self.store.observation_counts(now - 43200)
+        if total:
+            if not queue and not recent_items:
+                bubbles = []
+            header = (
+                f"观察模式 · 过去 12 小时 {total} 条，预计触发 {positives} 条"
+                if is_zh else f"Observe · 12h: {positives}/{total} would trigger"
+            )
+            samples = self.store.list_observations(since=now - 43200, positives=True, limit=3)
+            bubbles.append("\n".join([header, *(
+                f"{item['channel_id']} · {item['category']} · {item['reason']}" for item in samples
+            )]))
+        self.store.set_kv("observe_quiet_pending", False)
         for bubble in bubbles:
             await self._send_owner_reply(notifier_name, bubble)
         self.store.set_kv("last_brief_sent_at", now)
@@ -609,7 +709,7 @@ class WatchpostEngine:
         if self.get_quiet_status(now_ts=now_ts)["active"]:
             return 0
         raw_queue = self.store.get_kv("quiet_digest_queue", [])
-        if not isinstance(raw_queue, list) or not raw_queue:
+        if not raw_queue and not self.store.get_kv("observe_quiet_pending", False):
             return 0
         res = await self.send_briefing(now_ts=now_ts)
         return int(res.get("queued_flushed") or 0)
@@ -687,7 +787,7 @@ class WatchpostEngine:
 
     async def _on_debounced_error(self, key: str, items: list[NormalizedMessage], exc: Exception) -> None:
         safe_err = redact_secrets(str(exc))
-        channel_id = key.split("::", 1)[0]
+        channel_id = json.loads(key)[0] if key.startswith("[") else key.split("::", 1)[0]
         ch = self.store.get_channel(channel_id)
         label = ch.name if ch else channel_id
         logger.warning("Channel batch processing failed (%s, %d msgs): %s", label, len(items), safe_err)
@@ -746,30 +846,47 @@ class WatchpostEngine:
 
         max_pos = max((m.position for m in newer), default=channel.cursor_pos)
         max_ms = max((m.create_ms for m in newer), default=channel.cursor_ms)
-        self.store.advance_channel_cursor(channel_id, max_pos, max_ms)
+        shadow = channel.autonomy_mode == AutonomyMode.observe
+        if not shadow:
+            self.store.advance_channel_cursor(channel_id, max_pos, max_ms)
 
         non_deleted = [m for m in newer if not m.deleted and m.msg_type != "system"]
         self.store.record_messages(channel_id, non_deleted)
 
         ref_ms = now_ms if now_ms is not None else int(time.time() * 1000)
         max_age_ms = channel.max_catchup_age_s * 1000
-        triggers: list[NormalizedMessage] = []
-        for msg in non_deleted:
-            if not should_trigger(channel, msg):
-                continue
-            if max_age_ms > 0 and msg.create_ms > 0 and (ref_ms - msg.create_ms) > max_age_ms:
-                continue
-            triggers.append(msg)
-
-        if not triggers:
-            return []
-
         groups: dict[str, list[NormalizedMessage]] = {}
-        if channel.chat_type == ChatType.group:
-            for msg in triggers:
-                groups.setdefault(f"{channel_id}::{msg.sender_id or 'unknown'}", []).append(msg)
-        else:
-            groups[f"{channel_id}::p2p"] = triggers
+        fingerprint = self._policy_key(channel)
+        async def classify(msg: NormalizedMessage) -> Verdict:
+            if reason := rejection_reason(channel, msg):
+                return Verdict(category="noise", reason=reason)
+            if max_age_ms > 0 and msg.create_ms > 0 and ref_ms - msg.create_ms > max_age_ms:
+                return Verdict(category="noise", reason="Outside catch-up window")
+            if not channel.strict:
+                return Verdict(category="actionable_issue", reason="Legacy trigger")
+            try:
+                async with self._assessment_slots, asyncio.timeout(30):
+                    return Verdict.model_validate(await self.assessor.assess(channel, msg))
+            except Exception:
+                return Verdict(category="noise", reason="Assessment failed")
+
+        # Preserve inbound order even when classifier calls finish out of order.
+        verdicts = await asyncio.gather(*(classify(msg) for msg in newer))
+        for msg, verdict in zip(newer, verdicts, strict=True):
+            draft = verdict.category == "qa" and channel.qa_action == "read_only"
+            admitted = verdict.category == "actionable_issue" or draft
+            if shadow:
+                self.store.record_observation(channel, msg, verdict.category, verdict.reason, admitted)
+            elif admitted:
+                sender = msg.sender_id if channel.chat_type == ChatType.group else ""
+                key = json.dumps([channel.id, sender, fingerprint, draft])
+                groups.setdefault(key, []).append(msg)
+
+        if shadow:
+            if self.get_quiet_status()["active"]:
+                self.store.set_kv("observe_quiet_pending", True)
+            self.store.advance_channel_cursor(channel_id, max_pos, max_ms)
+            return []
 
         if debounced:
             for key, items in groups.items():
@@ -777,8 +894,8 @@ class WatchpostEngine:
             return []
 
         created: list[ThreadRecord] = []
-        for batch in groups.values():
-            th = await self._process_trigger_batch(channel, batch)
+        for key, batch in groups.items():
+            th = await self._dispatch_admitted(key, batch)
             if th is not None:
                 created.append(th)
         return created
@@ -786,11 +903,34 @@ class WatchpostEngine:
     async def flush_all(self) -> int:
         return await self.debouncer.flush_all()
 
+    @staticmethod
+    def _policy_key(channel: ChannelConfig) -> str:
+        return hashlib.sha256(json.dumps(channel.admission_policy(), sort_keys=True).encode()).hexdigest()
+
+    @staticmethod
+    def _draft_channel(channel: ChannelConfig) -> ChannelConfig:
+        return channel.model_copy(update={
+            "autonomy_mode": AutonomyMode.assistant_only,
+            "trigger_mode": TriggerMode.inferred_issue,
+            "worker_privilege": "standard",
+            "merge_policy": channel.merge_policy.model_copy(update={"enabled": False}),
+        })
+
     async def _on_debounced_batch(self, key: str, items: list[NormalizedMessage]) -> None:
-        channel_id = key.split("::", 1)[0]
+        await self._dispatch_admitted(key, items)
+
+    async def _dispatch_admitted(self, key: str, items: list[NormalizedMessage]) -> ThreadRecord | None:
+        channel_id, _, fingerprint, draft = json.loads(key)
         channel = self.store.get_channel(channel_id)
-        if channel is not None and items:
-            await self._process_trigger_batch(channel, items)
+        # Never promote queued messages after a reload or a change in policy.
+        if not channel or not channel.enabled or self._policy_key(channel) != fingerprint:
+            return None
+        if channel.autonomy_mode == AutonomyMode.observe or not items:
+            return None
+        admission_key = ("qa:" if draft else "issue:") + fingerprint if channel.strict else ""
+        return await self._process_trigger_batch(
+            self._draft_channel(channel) if draft else channel, items, admission_key=admission_key,
+        )
 
     async def _enrich_media(self, channel: ChannelConfig, msgs: list[NormalizedMessage]) -> None:
         adapter = self.adapters.get(channel.adapter)
@@ -818,8 +958,15 @@ class WatchpostEngine:
         self,
         channel: ChannelConfig,
         batch: list[NormalizedMessage],
+        *,
+        admission_key: str = "",
     ) -> ThreadRecord | None:
-        recent_messages = self.store.get_recent_messages(channel.id, limit=50)
+        if channel.autonomy_mode == AutonomyMode.observe or (channel.strict and not admission_key):
+            return None
+        if channel.strict:
+            # Do not reintroduce rejected messages via history, reply previews or media.
+            batch = [m.model_copy(update={"reply_preview": "", "media_refs": [], "artifacts": []}) for m in batch]
+        recent_messages = [] if channel.strict else self.store.get_recent_messages(channel.id, limit=50)
         adapter = self.adapters.get(channel.adapter)
         now_ts = time.time()
 
@@ -828,6 +975,8 @@ class WatchpostEngine:
 
         if channel.chat_type == ChatType.group:
             async def _fetch_missing(ids: list[str]) -> list[NormalizedMessage]:
+                if channel.strict:
+                    return []
                 found = self.store.get_messages_by_external_ids(channel.id, ids)
                 found_ids = {m.message_id for m in found}
                 still = [mid for mid in ids if mid not in found_ids]
@@ -864,6 +1013,8 @@ class WatchpostEngine:
                 now_ts=now_ts,
             )
 
+        if matched_thread and matched_thread.admission_key != admission_key:
+            matched_thread = None
         has_active = matched_thread is not None
         if is_small_talk_only(batch, recent_messages, has_active):
             return None
@@ -902,6 +1053,7 @@ class WatchpostEngine:
             active_record = self.store.create_or_update_thread(
                 ThreadRecord(
                     id=thread_id,
+                    admission_key=admission_key,
                     channel_id=channel.id,
                     backend=self.backend.name,
                     backend_thread_ref=(cur_ref if should_steer else f"pending_{thread_id}"),
@@ -931,54 +1083,27 @@ class WatchpostEngine:
 
             try:
                 async with self._typing_indicator(enabled=not suppress_notify):
-                    async with self._acquire_turn(
-                        target_cwd,
-                        write_lock=(channel.autonomy_mode == AutonomyMode.auto_fix),
-                    ):
-                        if should_steer:
-                            steer_msg = build_steer_prompt(
-                                channel,
-                                recent_messages,
-                                batch,
-                                group_context=group_ctx,
-                                language=self.config.language,
+                    if should_steer:
+                        prompt = build_steer_prompt(
+                            channel, recent_messages, batch, group_context=group_ctx, language=self.config.language,
+                        )
+                    else:
+                        cross_memory = []
+                        if not channel.strict and self.config.cross_channel_window_s > 0 and self.config.cross_channel_max_items > 0:
+                            cross_memory = self.store.get_recent_cross_channel_context(
+                                exclude_channel_id=channel.id,
+                                workspace_dir=str(target_cwd),
+                                window_s=self.config.cross_channel_window_s,
+                                limit=self.config.cross_channel_max_items,
+                                now_ts=now_ts,
                             )
-                            result = await self._invoke_steer_thread(
-                                cur_ref,
-                                title,
-                                steer_msg,
-                                cwd=target_cwd,
-                                channel=channel,
-                                approved_go=False,
-                            )
-                            backend_ref = cur_ref
-                        else:
-                            cross_memory = (
-                                self.store.get_recent_cross_channel_context(
-                                    exclude_channel_id=channel.id,
-                                    workspace_dir=str(target_cwd),
-                                    window_s=self.config.cross_channel_window_s,
-                                    limit=self.config.cross_channel_max_items,
-                                    now_ts=now_ts,
-                                )
-                                if self.config.cross_channel_window_s > 0 and self.config.cross_channel_max_items > 0
-                                else []
-                            )
-                            prompt = build_new_thread_prompt(
-                                channel,
-                                channel.persona_text,
-                                recent_messages,
-                                batch,
-                                group_context=group_ctx,
-                                cross_channel_memory=cross_memory,
-                                language=self.config.language,
-                            )
-                            backend_ref, result = await self.backend.start_thread(
-                                title,
-                                prompt,
-                                cwd=target_cwd,
-                                channel=channel,
-                            )
+                        prompt = build_new_thread_prompt(
+                            channel, channel.persona_text, recent_messages, batch,
+                            group_context=group_ctx, cross_channel_memory=cross_memory, language=self.config.language,
+                        )
+                    backend_ref, result, report = await self._execute_turn(
+                        channel, active_record, target_cwd, title, prompt, cur_ref if should_steer else "",
+                    )
             except BaseException:
                 self.store.create_or_update_thread(
                     active_record.model_copy(
@@ -997,6 +1122,8 @@ class WatchpostEngine:
                 error=result.error,
                 language=self.config.language,
             )
+            if report:
+                all_bubbles.append(report)
             pending_go = (
                 channel.autonomy_mode in {AutonomyMode.diagnose_only, AutonomyMode.auto_fix}
                 and result.triage_mode == TriageMode.mode_4_bug
@@ -1041,14 +1168,14 @@ class WatchpostEngine:
 
             if suppress_notify:
                 quiet_summary = (
-                    " ".join(result.summary_bubbles[:2]).strip()
+                    report or " ".join(result.summary_bubbles[:2]).strip()
                     or strip_markdown(result.raw_text)
                     or result.error
                 )
                 self._queue_quiet_digest_item(
                     channel,
                     record,
-                    quiet_summary,
+                    f"{result.error} {report}".strip() if result.error else quiet_summary,
                     draft_reply or result.suggested_reply,
                     now_ts=now_ts,
                 )
@@ -1068,6 +1195,9 @@ class WatchpostEngine:
         thread = self.store.get_thread(thread_id)
         if thread is None:
             raise KeyError(f"Unknown thread: {thread_id}")
+        channel = self.store.get_channel(thread.channel_id)
+        if channel and channel.autonomy_mode == AutonomyMode.observe and not _go_already_claimed:
+            raise ValueError("Observe channels cannot execute turns")
         marked_active = bool(approved_go and _go_already_claimed)
         if approved_go and not _go_already_claimed:
             if not self.store.claim_pending_go(thread_id):
@@ -1075,10 +1205,17 @@ class WatchpostEngine:
             marked_active = True
             thread = thread.model_copy(update={"pending_go": False, "status": ThreadStatus.active})
         try:
-            channel = self.store.get_channel(thread.channel_id)
             if channel is None:
                 raise KeyError(f"Unknown channel: {thread.channel_id}")
 
+            if channel.autonomy_mode == AutonomyMode.observe:
+                raise ValueError("Observe channels cannot execute turns")
+            if thread.admission_key.startswith("qa:"):
+                if approved_go:
+                    raise ValueError("Drafts are read-only")
+                channel = self._draft_channel(channel)
+            elif channel.strict and thread.admission_key != "issue:" + self._policy_key(channel):
+                raise ValueError("This thread was not assessed under the current policy")
             async with self._get_thread_lock(thread_id):
                 latest = self.store.get_thread(thread_id)
                 if latest is not None:
@@ -1132,28 +1269,11 @@ class WatchpostEngine:
                     or thread
                 )
                 marked_active = True
-                write_lock = bool(is_personal or approved_go or channel.autonomy_mode == AutonomyMode.auto_fix)
-                cur_ref = active_thread.backend_thread_ref
-                has_real_ref = bool(cur_ref) and not cur_ref.startswith("pending_")
                 async with self._typing_indicator():
-                    async with self._acquire_turn(target_cwd, write_lock=write_lock):
-                        if has_real_ref:
-                            result = await self._invoke_steer_thread(
-                                cur_ref,
-                                steer_title,
-                                steer_prompt,
-                                cwd=target_cwd,
-                                channel=channel,
-                                approved_go=approved_go,
-                            )
-                            new_backend_ref = cur_ref
-                        else:
-                            new_backend_ref, result = await self.backend.start_thread(
-                                steer_title,
-                                steer_prompt,
-                                cwd=target_cwd,
-                                channel=channel,
-                            )
+                    new_backend_ref, result, report = await self._execute_turn(
+                        channel, active_thread, target_cwd, steer_title, steer_prompt,
+                        cur_ref if has_real_ref else "", approved_go=approved_go, personal=is_personal,
+                    )
 
                 if not has_real_ref and new_backend_ref:
                     self.store.create_or_update_thread(
@@ -1169,6 +1289,8 @@ class WatchpostEngine:
                     language=self.config.language,
                     include_header=not is_personal,
                 )
+                if report:
+                    all_bubbles.append(report)
                 next_status = ThreadStatus.error if result.error else ThreadStatus.completed
                 updated = (
                     self.store.set_thread_status(
@@ -1752,6 +1874,9 @@ class WatchpostEngine:
             return None
 
         target_ch = self.store.get_channel(target_thread.channel_id) if target_thread else None
+        if target_ch and target_ch.autonomy_mode == AutonomyMode.observe:
+            await self._send_owner_reply(action.notifier, "观察模式下禁止执行。" if is_zh else "Observe mode blocks execution.")
+            return None
         steer_text = (await self._format_owner_action_message(action, channel=target_ch)) or ("go" if approved_go else "")
 
         if approved_go and not self.store.claim_pending_go(target_id):

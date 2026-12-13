@@ -6,13 +6,19 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 
 class AutonomyMode(str, Enum):
     assistant_only = "assistant_only"
     diagnose_only = "diagnose_only"
     auto_fix = "auto_fix"
+    observe = "observe"
+    auto_merge = "auto_merge"
+
+    @property
+    def writable(self) -> bool:
+        return self in {AutonomyMode.auto_fix, AutonomyMode.auto_merge}
 
 
 class ChatType(str, Enum):
@@ -23,6 +29,7 @@ class ChatType(str, Enum):
 class TriggerMode(str, Enum):
     all = "all"
     mention_owner = "mention_owner"
+    inferred_issue = "inferred_issue"
 
 
 class TriageMode(str, Enum):
@@ -84,7 +91,26 @@ class NormalizedMessage(BaseModel):
     artifacts: list[MediaArtifact] = Field(default_factory=list)
 
 
+class MergePolicy(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool | None = None  # inherit auto_merge when unset
+    strategy: Literal["local_merge", "gh_pr_merge"] = "local_merge"
+    target_branch: str = "main"
+    verify_cmd: list[str] = Field(default_factory=list)
+    max_changed_lines: int = Field(default=300, ge=0)
+    forbidden_paths: list[str] = Field(default_factory=lambda: [".github", ".env*", ".gitmodules"])
+
+
 class ChannelConfig(BaseModel):
+    # Set only by the host after checking the worktree. Never loaded from JSON.
+    _isolated_cwd: Path | None = PrivateAttr(default=None)
+    topic_scope: str = ""
+    allowed_senders: list[str] = Field(default_factory=list)
+    qa_action: Literal["ignore", "read_only"] = "ignore"
+    worker_privilege: Literal["standard", "high"] | None = None
+    merge_policy: MergePolicy = Field(default_factory=MergePolicy)
+
     id: str
     adapter: str
     external_chat_id: str
@@ -107,6 +133,31 @@ class ChannelConfig(BaseModel):
     cursor_ms: int = 0
     workspace_dir: str = ""
     enabled: bool = True
+
+    @property
+    def strict(self) -> bool:
+        return self.trigger_mode == TriggerMode.inferred_issue or self.autonomy_mode in {
+            AutonomyMode.observe, AutonomyMode.auto_merge
+        }
+
+    @property
+    def high_privilege(self) -> bool:
+        if self.worker_privilege is None:
+            return self.autonomy_mode == AutonomyMode.auto_merge
+        return self.worker_privilege == "high"
+
+    @property
+    def merge_enabled(self) -> bool:
+        if self.merge_policy.enabled is None:
+            return self.autonomy_mode == AutonomyMode.auto_merge
+        return self.merge_policy.enabled
+
+    def admission_policy(self) -> dict[str, Any]:
+        return self.model_dump(mode="json", include={
+            "trigger_mode", "chat_type", "autonomy_mode", "topic_scope", "allowed_senders",
+            "qa_action", "ignore_bots", "enabled", "max_catchup_age_s", "worker_privilege",
+            "merge_policy", "workspace_dir", "adapter", "external_chat_id",
+        })
 
 
 class GroupContext(BaseModel):
@@ -135,6 +186,7 @@ class ThreadRecord(BaseModel):
     sender_name: str = ""
     title: str = ""
     status: ThreadStatus = ThreadStatus.active
+    admission_key: str = ""
     root_msg_id: str = ""
     message_ids: list[str] = Field(default_factory=list)
     triage_mode: TriageMode = TriageMode.mode_1_qa

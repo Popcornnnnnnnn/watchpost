@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 import sqlite3
 import tempfile
 import time
@@ -26,7 +27,7 @@ def test_schema_wal_and_channel_thread_lifecycle() -> None:
         db_path = Path(tmp) / "watchpost.db"
         store = WatchpostStore(db_path)
 
-        with sqlite3.connect(db_path) as conn:
+        with closing(sqlite3.connect(db_path)) as conn:
             mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
             assert str(mode).lower() == "wal"
             tables = {
