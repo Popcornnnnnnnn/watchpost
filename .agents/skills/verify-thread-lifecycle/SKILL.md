@@ -9,14 +9,14 @@ Checks the TLA+ model in `formal/WatchpostThread.tla` against the invariants gov
 
 ## Coverage & Sync Record
 
-- `sync_commit`: `106adc1`
+- `sync_commit`: `1bbba96`
 - **Covered files & symbols:**
-  - `src/watchpost/engine.py`: `_AsyncRWLock`, `_get_thread_lock`, `_acquire_turn`, `_dispatch_admitted`, `_execute_turn`, `_process_trigger_batch`, `steer_from_owner`, `dismiss_go`, `handle_owner_action`
+  - `src/watchpost/engine.py`: `_AsyncRWLock`, `_get_thread_lock`, `_acquire_turn`, `_guard_primary`, `_dispatch_admitted`, `_execute_turn`, `_process_trigger_batch`, `steer_from_owner`, `dismiss_go`, `handle_owner_action`
   - `src/watchpost/worktree.py` and `src/watchpost/merge_gate.py`: `prepare`, `merge` (success and failure transitions)
   - `src/watchpost/store.py`: `create_or_update_thread`, `dismiss_thread_go`, `claim_pending_go`, `set_thread_status`, `dismiss_all_pending_go`, `recover_stale_active_threads`
 - **Check for code drift since last sync:**
   ```sh
-  git diff 106adc1..HEAD -- src/watchpost/{engine,store,worktree,merge_gate}.py
+  git diff 1bbba96..HEAD -- src/watchpost/{engine,store,worktree,merge_gate}.py
   ```
 
 If covered files changed after `sync_commit`, follow the installed `maintain-formal-verification-skill` before interpreting a pass. Only move `sync_commit` forward after confirming `formal/WatchpostThread.tla` accurately describes `HEAD` and passes a mutation check.
@@ -30,17 +30,18 @@ If covered files changed after `sync_commit`, follow the installed `maintain-for
 5. **`ExclusiveTarget`** allows only one check or integration on a shared target, excluding primary workspace turns.
 6. **`OnlyIssuesWrite`** keeps observation, rejection and question drafts out of isolated writes.
 7. **`OnlyVerifiedMerge`** requires the host gate to pass for the same job before integration.
+8. **`NoIntegrationDuringWorker`** excludes host integration while a worker holds a shared primary checkout lock.
 
 ## Bounds, Assumptions & Out-of-Scope
 
 - **Bounds:** One approval thread, 2 inbound channel batches (`inb1`, `inb2` covering placeholder steer check, real steer, and fresh start), `hadRealRef` tracking, 1 owner `go` attempt (`OwnerClaimGo`, `OwnerGoFailAfterClaim`, `OwnerGoStartWrite`, `goExecCount <= 2`) plus duplicate tap check (`SecondGoAttempt`), 1 owner follow-up steer (`ownerSteer`), and at most 1 daemon crash/restart (`restarted`).
-- **Concurrent jobs.** Two additional strict channel threads can write in parallel in separate worktrees. The model abstracts the classifier to four decisions and each host check to a pass or failure. A restart retains interrupted work. The original approval thread models shared turns and conservatively holds its workspace for the approved write.
+- **Concurrent jobs.** Two additional strict channel threads can write in parallel in separate worktrees. Workers guard the primary checkout as readers until their snapshot comparison finishes. A failed comparison retains the checkout. Verification takes the exclusive lock and failed integration or readback also retains the checkout. The model abstracts the classifier to four decisions and each host check to a pass or failure. A restart retains interrupted work. The original approval thread models shared turns and conservatively holds its workspace for the approved write.
 - **Out of scope:** Classifier accuracy, subprocess permissions, external Git writers, GitHub races, exact diffs, verification command effects and cleanup after a crash. Quiet-hours digest queuing (`quiet_digest_queue`), external adapter cursor/debouncer timing (`BurstDebouncer`), personal direct-chat threads (`personal_direct`), and `FallbackBackend` failover internals.
 
-## Verified Status at `106adc1`
+## Verified Status at `1bbba96`
 
-- **Model check (`WatchpostThread`).** TLC generated 18,278 states, including 5,977 distinct states. All seven invariants and deadlock checks pass. The graph exceeds the default chart budget.
-- **Mutation proof.** Removing only `HoldingTarget = {}` from `TakeTarget` breaks `ExclusiveTarget` after four steps. Both jobs start isolated writes, then both enter the gate. The real engine replay in `tests/test_worktree_gate.py::test_parallel_writes_serial_merges_and_receipts` asserts that the writes overlap and the gate calls do not.
+- **Model check (`WatchpostThread`).** TLC generated 34,512 states, including 9,980 distinct states. All eight invariants and deadlock checks pass. The graph exceeds the default chart budget.
+- **Mutation proof.** Removing only the empty `RunningWorkers` guard from `TakeTarget` breaks `NoIntegrationDuringWorker` after six steps. Two jobs enter isolated work, then the first finishes and takes the target while the second is still running. The replay in `tests/test_worktree_gate.py::test_integration_waits_for_other_worker_snapshot` checks that the actual engine waits for the second reader.
 - **History:** Baseline violations discovered at `c54ddfb` (`NoPlaceholderSteer`, `NoConcurrentWriteAndRead`, `NoZombieAwaitingGo`) were fixed in `131b853` with regression tests in `tests/test_formal_state_regressions.py` and `tests/test_v040_launch_readiness.py`.
 
 Treat any failure in these invariants or `NoDeadlock` as an immediate release blocker.

@@ -44,6 +44,7 @@ ThreadLockFree ==
 \* _dispatch_admitted and _execute_turn use a policy snapshot, an isolated cwd
 \* for each writer and an exclusive target lock across verification and merge.
 Jobs == {1, 2}
+RunningWorkers == {j \in Jobs : phase[j] = "guarded"}
 HoldingTarget == {j \in Jobs : phase[j] \in {"checking", "verified"}}
 Move(j, p) == phase' = [phase EXCEPT ![j] = p]
 
@@ -52,6 +53,7 @@ WorkspaceReadAllowed ==
     /\ ownerGo /= "running_write"
 
 WorkspaceWriteAllowed ==
+    /\ RunningWorkers = {}
     /\ HoldingTarget = {}
     /\ inb1 /= "running_start"
     /\ inb2 \notin {"running_steer_ph", "running_steer_real", "running_start_fresh"}
@@ -176,7 +178,7 @@ SecondGoAttempt ==
 
 DaemonRestart ==
     /\ ~restarted
-    /\ ((\E j \in Jobs : phase[j] \in {"isolated", "checking", "verified"})
+    /\ ((\E j \in Jobs : phase[j] \in {"isolated", "guarded", "waiting", "checking", "verified"})
         \/ inb1 = "running_start"
         \/ inb2 \in {"running_steer_ph", "running_steer_real", "running_start_fresh"}
         \/ ownerGo \in {"claimed_gap", "running_write"}
@@ -220,9 +222,25 @@ Decide ==
             /\ Move(j, IF verdict = "issue" THEN "isolated" ELSE "done")
         /\ UNCHANGED passed
 
-TakeTarget ==
+\* _guard_primary shares the primary lock while the worker holds its own
+\* checkout. Unexpected primary drift or worker failure retains the checkout.
+StartWorker ==
     \E j \in Jobs :
         /\ phase[j] = "isolated"
+        /\ WorkspaceReadAllowed
+        /\ Move(j, "guarded")
+        /\ UNCHANGED <<decision, passed>>
+
+FinishWorker ==
+    \E j \in Jobs :
+        /\ phase[j] = "guarded"
+        /\ (Move(j, "waiting") \/ Move(j, "retained"))
+        /\ UNCHANGED <<decision, passed>>
+
+TakeTarget ==
+    \E j \in Jobs :
+        /\ phase[j] = "waiting"
+        /\ RunningWorkers = {}
         /\ HoldingTarget = {}
         /\ ThreadLockFree
         /\ Move(j, "checking")
@@ -240,11 +258,11 @@ CheckCandidate ==
 Integrate ==
     \E j \in Jobs :
         /\ phase[j] = "verified"
-        /\ Move(j, "merged")
+        /\ (Move(j, "merged") \/ Move(j, "retained"))
         /\ UNCHANGED <<decision, passed>>
 
 RestartWorkers ==
-    /\ phase' = [j \in Jobs |-> IF phase[j] \in {"isolated", "checking", "verified"}
+    /\ phase' = [j \in Jobs |-> IF phase[j] \in {"isolated", "guarded", "waiting", "checking", "verified"}
                                  THEN "retained" ELSE phase[j]]
     /\ UNCHANGED <<decision, passed>>
 
@@ -253,12 +271,15 @@ Next ==
        /\ UNCHANGED <<phase, decision, passed>>
     \/ /\ DaemonRestart
        /\ RestartWorkers
-    \/ /\ Decide \/ TakeTarget \/ CheckCandidate \/ Integrate
+    \/ /\ Decide \/ StartWorker \/ FinishWorker \/ TakeTarget \/ CheckCandidate \/ Integrate
        /\ UNCHANGED vars
 
 ExclusiveTarget ==
     /\ ~(1 \in HoldingTarget /\ 2 \in HoldingTarget)
     /\ (HoldingTarget /= {} => ThreadLockFree)
+
+NoIntegrationDuringWorker ==
+    RunningWorkers /= {} => (HoldingTarget = {} /\ ownerGo /= "running_write")
 
 OnlyIssuesWrite ==
     \A j \in Jobs : phase[j] \notin {"new", "done"} => decision[j] = "issue"
