@@ -27,6 +27,7 @@ VARIABLES
     ownerGo,      \* "idle", "claimed_gap", "running_write", "done"
     ownerSteer,   \* "idle", "running_ro", "done"
     goExecCount,  \* 0..2
+    phase, decision, passed,
     restarted     \* BOOLEAN
 
 vars == <<status, pendingGo, backendRef, hadRealRef, inb1, inb2, ownerGo, ownerSteer, goExecCount, restarted>>
@@ -39,16 +40,28 @@ ThreadLockFree ==
     /\ ownerSteer /= "running_ro"
 
 \* Mirrors _AsyncRWLock shared/exclusive workspace gate (_acquire_turn).
+\* Two independent channel threads share the target with the original thread.
+\* _dispatch_admitted and _execute_turn use a policy snapshot, an isolated cwd
+\* for each writer and an exclusive target lock across verification and merge.
+Jobs == {1, 2}
+HoldingTarget == {j \in Jobs : phase[j] \in {"checking", "verified"}}
+Move(j, p) == phase' = [phase EXCEPT ![j] = p]
+
 WorkspaceReadAllowed ==
-    ownerGo /= "running_write"
+    /\ HoldingTarget = {}
+    /\ ownerGo /= "running_write"
 
 WorkspaceWriteAllowed ==
+    /\ HoldingTarget = {}
     /\ inb1 /= "running_start"
     /\ inb2 \notin {"running_steer_ph", "running_steer_real", "running_start_fresh"}
     /\ ownerSteer /= "running_ro"
     /\ ownerGo /= "running_write"
 
 Init ==
+    /\ phase = [j \in Jobs |-> "new"]
+    /\ decision = [j \in Jobs |-> "unknown"]
+    /\ passed = {}
     /\ status = "none"
     /\ pendingGo = FALSE
     /\ backendRef = "none"
@@ -163,7 +176,8 @@ SecondGoAttempt ==
 
 DaemonRestart ==
     /\ ~restarted
-    /\ (inb1 = "running_start"
+    /\ ((\E j \in Jobs : phase[j] \in {"isolated", "checking", "verified"})
+        \/ inb1 = "running_start"
         \/ inb2 \in {"running_steer_ph", "running_steer_real", "running_start_fresh"}
         \/ ownerGo \in {"claimed_gap", "running_write"}
         \/ ownerSteer = "running_ro")
@@ -180,9 +194,10 @@ Done ==
     /\ ThreadLockFree
     /\ ownerGo /= "claimed_gap"
     /\ status \in {"completed", "error", "awaiting_go"}
+    /\ \A j \in Jobs : phase[j] \in {"done", "retained", "merged"}
     /\ UNCHANGED vars
 
-Next ==
+LifecycleNext ==
     \/ Batch1Start
     \/ Batch1FinishAwaitingGo
     \/ Batch2Start
@@ -195,8 +210,61 @@ Next ==
     \/ OwnerGoFinishWrite
     \/ OwnerDismissGo
     \/ SecondGoAttempt
-    \/ DaemonRestart
     \/ Done
+
+Decide ==
+    \E j \in Jobs :
+        /\ phase[j] = "new"
+        /\ \E verdict \in {"observe", "reject", "draft", "issue"} :
+            /\ decision' = [decision EXCEPT ![j] = verdict]
+            /\ Move(j, IF verdict = "issue" THEN "isolated" ELSE "done")
+        /\ UNCHANGED passed
+
+TakeTarget ==
+    \E j \in Jobs :
+        /\ phase[j] = "isolated"
+        /\ HoldingTarget = {}
+        /\ ThreadLockFree
+        /\ Move(j, "checking")
+        /\ UNCHANGED <<decision, passed>>
+
+CheckCandidate ==
+    \E j \in Jobs :
+        /\ phase[j] = "checking"
+        /\ UNCHANGED decision
+        /\ \/ /\ Move(j, "verified")
+              /\ passed' = passed \cup {j}
+           \/ /\ Move(j, "retained")
+              /\ UNCHANGED passed
+
+Integrate ==
+    \E j \in Jobs :
+        /\ phase[j] = "verified"
+        /\ Move(j, "merged")
+        /\ UNCHANGED <<decision, passed>>
+
+RestartWorkers ==
+    /\ phase' = [j \in Jobs |-> IF phase[j] \in {"isolated", "checking", "verified"}
+                                 THEN "retained" ELSE phase[j]]
+    /\ UNCHANGED <<decision, passed>>
+
+Next ==
+    \/ /\ LifecycleNext
+       /\ UNCHANGED <<phase, decision, passed>>
+    \/ /\ DaemonRestart
+       /\ RestartWorkers
+    \/ /\ Decide \/ TakeTarget \/ CheckCandidate \/ Integrate
+       /\ UNCHANGED vars
+
+ExclusiveTarget ==
+    /\ ~(1 \in HoldingTarget /\ 2 \in HoldingTarget)
+    /\ (HoldingTarget /= {} => ThreadLockFree)
+
+OnlyIssuesWrite ==
+    \A j \in Jobs : phase[j] \notin {"new", "done"} => decision[j] = "issue"
+
+OnlyVerifiedMerge ==
+    \A j \in Jobs : phase[j] = "merged" => j \in passed
 
 NoPlaceholderSteer ==
     /\ inb2 /= "running_steer_ph"
