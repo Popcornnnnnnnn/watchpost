@@ -56,7 +56,7 @@ flowchart LR
   "allowed_senders": ["ou_engineer"], "qa_action": "ignore",
   "workspace_dir": "/path/to/station",
   "merge_policy": {"target_branch": "main", "max_changed_lines": 150,
-                   "verify_cmd": ["uv", "run", "pytest", "-q"]}
+                   "verify_cmd": ["./scripts/verify-offline"]}
 }
 ```
 
@@ -66,7 +66,11 @@ flowchart LR
 
 Git 项目收到 `go` 或自动修复时，每个线程在数据库旁的 `worktrees/` 下使用独立的 `watchpost/<thread_id>` 分支。数据库应放在仓库外。未合并的修改保留供检查。`auto_merge` 默认使用 `worker_privilege: "high"` 和本地合并。其他模式默认标准权限，需显式设置 `merge_policy.enabled: true` 才会在写入后自动合并。工作树只隔离工作文件，高权限进程仍能访问宿主机。仅使用可信后端，运行不可信代码时另设系统级沙箱。
 
-宿主检查提交、禁改路径 `forbidden_paths`（默认 `.github`、`.env*`、`.gitmodules`）、变更行数和冲突，并在临时合并结果上执行可选的验证命令参数列表。本地合并要求当前检出目标分支且目录干净。显式选择 `strategy: "gh_pr_merge"` 会向 origin 推送工作分支并使用已登录的 GitHub CLI。失败后先核对已有 PR，再决定是否重试。
+宿主逐个检查新增提交和最终差异，拒绝合并提交、二进制改动、累计行数超限和禁改路径（默认 `.github`、`.env*`、`.gitmodules`）。守护进程保留 30 天观察记录。标准权限无法写 Git 元数据时，可显式设置 `merge_policy.commit_standard_changes` 为 `true`，授权宿主代为提交从干净工作树开始的所有未忽略改动，再执行相同检查。
+
+将示例 `verify_cmd` 换成项目自己的离线测试命令。验证在临时合并结果上运行，使用临时主目录，限制文件访问并禁用外网。macOS 依赖 `sandbox-exec`，Linux 依赖可用的 `bubblewrap`。沙箱不可用时拒绝合并。执行期间主仓库 HEAD、目标分支或工作区状态变化会触发告警，已经发生的直接写入不会自动回滚。
+
+本地合并要求当前检出目标分支且目录干净。显式选择 `gh_pr_merge` 时，宿主从 origin 获取远端基线、推送工作分支并使用 GitHub CLI 合并，保留本地分支原状。GitHub 只能锁定 PR 的 head，宿主在**合并后**核对实际父提交和文件树，发现偏差会告警。失败后请先核对远端 PR。已消费的 `go` 不会自动重放。
 
 ## 快速开始（5 分钟上手）
 

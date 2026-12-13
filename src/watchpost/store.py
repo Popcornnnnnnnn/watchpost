@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import sqlite3
 import time
@@ -168,7 +169,22 @@ CREATE TABLE IF NOT EXISTS kv_state (
 """
 
 
+_POLICY_FIELDS = {"topic_scope", "allowed_senders", "qa_action", "worker_privilege", "merge_policy"}
+
+
 def _row_to_channel(row: sqlite3.Row) -> ChannelConfig:
+    try:
+        policy = json.loads(row["policy_json"])
+        if not isinstance(policy, dict) or policy.keys() - _POLICY_FIELDS:
+            raise ValueError("invalid channel policy")
+        return _channel_with_policy(row, policy)
+    except (ValueError, TypeError, RecursionError):
+        # Do not silently relax an unreadable sender or merge policy.
+        logging.getLogger("watchpost.store").warning("Disabled channel %s with invalid stored policy", row["id"])
+        return _channel_with_policy(row, {}, disabled=True)
+
+
+def _channel_with_policy(row: sqlite3.Row, policy: dict[str, Any], *, disabled: bool = False) -> ChannelConfig:
     ws_dir = row["workspace_dir"] if "workspace_dir" in row.keys() else ""
     return ChannelConfig(
         id=row["id"],
@@ -177,7 +193,7 @@ def _row_to_channel(row: sqlite3.Row) -> ChannelConfig:
         name=row["name"],
         chat_type=ChatType(row["chat_type"]),
         trigger_mode=TriggerMode(row["trigger_mode"]),
-        autonomy_mode=AutonomyMode(row["autonomy_mode"]),
+        autonomy_mode=AutonomyMode.observe if disabled else AutonomyMode(row["autonomy_mode"]),
         ignore_bots=bool(row["ignore_bots"]),
         persona_text=row["persona_text"],
         whisper_prompt=row["whisper_prompt"],
@@ -191,8 +207,8 @@ def _row_to_channel(row: sqlite3.Row) -> ChannelConfig:
         cursor_pos=int(row["cursor_pos"]),
         cursor_ms=int(row["cursor_ms"]),
         workspace_dir=str(ws_dir or ""),
-        enabled=bool(row["enabled"]),
-        **json.loads(row["policy_json"]),
+        enabled=not disabled and bool(row["enabled"]),
+        **policy,
     )
 
 
@@ -358,9 +374,7 @@ class WatchpostStore:
                     channel.workspace_dir,
                     int(channel.enabled),
                     now,
-                    channel.model_dump_json(include={
-                        "topic_scope", "allowed_senders", "qa_action", "worker_privilege", "merge_policy",
-                    }),
+                    channel.model_dump_json(include=_POLICY_FIELDS),
                 ),
             )
             row = conn.execute("SELECT * FROM channels WHERE id = ?", (channel.id,)).fetchone()
@@ -440,6 +454,11 @@ class WatchpostStore:
             item["would_trigger"] = bool(item["would_trigger"])
             results.append(item)
         return results
+
+    def prune_observations(self, *, now: float | None = None) -> int:
+        cutoff = (time.time() if now is None else now) - 30 * 86400
+        with self._connect() as conn:
+            return conn.execute("DELETE FROM observations WHERE created_at < ?", (cutoff,)).rowcount
 
     def observation_counts(self, since: float) -> tuple[int, int]:
         with self._connect() as conn:

@@ -56,7 +56,7 @@ For Feishu groups or DMs, start with a channel like this in `config.json`. Repla
   "allowed_senders": ["ou_engineer"], "qa_action": "ignore",
   "workspace_dir": "/path/to/station",
   "merge_policy": {"target_branch": "main", "max_changed_lines": 150,
-                   "verify_cmd": ["uv", "run", "pytest", "-q"]}
+                   "verify_cmd": ["./scripts/verify-offline"]}
 }
 ```
 
@@ -66,7 +66,11 @@ Both `observe` and `auto_merge` enforce strict admission. Inspect SQLite decisio
 
 Git writes after `go` or during automatic fixes use `watchpost/<thread_id>` under the database directory's `worktrees/` folder. Keep that directory outside the repo. Unmerged work stays available for review. `auto_merge` defaults to `worker_privilege: "high"` and local merging. Other modes default to standard privilege and require `merge_policy.enabled: true` for automatic integration. Worktrees isolate files only. High privilege can access the host. Use trusted workers and a separate OS sandbox for untrusted code.
 
-The host checks committed changes, `forbidden_paths` (default `.github`, `.env*`, `.gitmodules`), line count, conflicts and optional verification argv on a fresh merge candidate. Local merging needs a clean checkout of the target. Explicit `strategy: "gh_pr_merge"` pushes the worker branch to origin and uses an authenticated GitHub CLI. Review any pending PR before retrying a failed gate.
+The host checks each new commit and the final diff. It rejects merge commits, binary changes, excessive cumulative lines and forbidden paths (default `.github`, `.env*`, `.gitmodules`). The daemon keeps observations for 30 days. For a standard worker that cannot write Git metadata, explicitly set `merge_policy.commit_standard_changes` to `true` to let the host commit non-ignored edits from a clean worktree before checking them.
+
+Replace the sample `verify_cmd` with your offline test argv. It runs on a fresh candidate with a temporary home, restricted filesystem and no external network. macOS requires `sandbox-exec` and Linux requires usable `bubblewrap`. Sandbox failures block merging. A changed primary HEAD, target or checkout status during execution triggers an alert. This detects drift and cannot undo direct host writes.
+
+Local merging requires a clean checkout of the target. Explicit `gh_pr_merge` fetches the remote base and publishes the worker branch using origin and GitHub CLI. It leaves local branches alone. GitHub pins only the PR head. Watchpost checks the resulting parents and tree **after** merging and alerts on a mismatch. Inspect the remote PR before retrying. A consumed `go` is never replayed automatically.
 
 ## Quickstart (5-Minute Onboarding)
 

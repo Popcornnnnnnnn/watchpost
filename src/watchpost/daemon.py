@@ -622,6 +622,7 @@ class WatchpostDaemon:
             if recovered:
                 logger.warning("Recovered %d orphaned active thread(s) on startup", recovered)
 
+            self.engine.store.prune_observations()
             pruned_init = prune_old_media(
                 self.engine.media_dir,
                 max_age_days=int(getattr(self.engine.config, "media_retention_days", 14) or 14),
@@ -715,6 +716,7 @@ class WatchpostDaemon:
                     await self.engine.poll_all_channels(seed_if_empty=False, debounced=True)
                     await self.engine.flush_quiet_digest_if_due()
                     if time.monotonic() >= next_prune_at:
+                        self.engine.store.prune_observations()
                         prune_old_media(
                             self.engine.media_dir,
                             max_age_days=int(getattr(self.engine.config, "media_retention_days", 14) or 14),

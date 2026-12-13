@@ -16,13 +16,13 @@ class GateError(RuntimeError):
     """An owner-visible failure which must not fall back to the main checkout."""
 
 
-async def run(cwd: Path, *args: str, timeout: int = 60, label: str = "") -> str:
-    name = label or " ".join(args[:2])
+async def run(cwd: Path, *args: str, timeout: int = 60, label: str = "", env: dict[str, str] | None = None) -> str:
+    name = label or " ".join(arg for arg in args[:3] if arg != "--no-replace-objects")
     try:
         proc = await asyncio.create_subprocess_exec(
             *args, cwd=cwd, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE, start_new_session=os.name == "posix",
-            env={k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "WATCHPOST_"))},
+            env=env if env is not None else {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "WATCHPOST_"))},
         )
     except OSError as exc:
         raise GateError(f"{name}: {exc.strerror}") from exc
@@ -41,7 +41,14 @@ async def run(cwd: Path, *args: str, timeout: int = 60, label: str = "") -> str:
 
 
 async def git(cwd: Path, *args: str) -> str:
-    return await run(cwd, "git", *args)
+    return await run(cwd, "git", "--no-replace-objects", *args)
+
+
+async def remote_base(repo: Path, target: str) -> str:
+    """Fetch without moving local branches or overwriting the owner's FETCH_HEAD."""
+    ref = f"refs/remotes/origin/{target}"
+    await git(repo, "fetch", "--no-tags", "--no-write-fetch-head", "origin", f"refs/heads/{target}:{ref}")
+    return await git(repo, "rev-parse", "--verify", ref)
 
 
 @dataclass(frozen=True)
@@ -50,6 +57,15 @@ class Worktree:
     path: Path
     cwd: Path
     branch: str
+
+    async def primary_state(self, target: str) -> tuple[str, ...]:
+        """Sample checkout and target while the host holds a shared workspace lock."""
+        return (
+            await git(self.repo, "rev-parse", "HEAD"),
+            await git(self.repo, "branch", "--show-current"),
+            await git(self.repo, "rev-parse", "--verify", f"refs/heads/{target}") if target else "",
+            await git(self.repo, "status", "--porcelain", "-z", "--untracked-files=all"),
+        )
 
     async def check(self) -> str:
         if self.path.resolve() != self.path or self.cwd.resolve() != self.cwd:
@@ -76,7 +92,7 @@ class Worktree:
 
 
 async def prepare(
-    cwd: Path, state: Path, channel_id: str, thread_id: str, *, target: str = "",
+    cwd: Path, state: Path, channel_id: str, thread_id: str, *, target: str = "", remote: bool = False,
 ) -> Worktree | None:
     cwd = cwd.expanduser().resolve()
     # A broken repository must fail closed, not silently become a shared write.
@@ -97,6 +113,8 @@ async def prepare(
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         base = f"refs/heads/{target}" if target else "HEAD"
+        if remote:
+            base = await remote_base(repo, target)
         await git(repo, "worktree", "add", "-b", tree.branch, str(path), base)
     await tree.check()
     return tree

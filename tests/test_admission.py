@@ -184,3 +184,41 @@ def test_schema_v2_upgrade_preserves_channel_and_cursor(tmp_path):
     restored = WatchpostStore(db).get_channel("station")
     assert restored.cursor_pos == 22 and restored.trigger_mode == TriggerMode.all
     assert not restored.high_privilege and not restored.merge_enabled
+
+
+@pytest.mark.parametrize("policy", ['[]', '{"adapter":"unknown"}', '{"qa_action":"yes"}', 'not json'])
+def test_corrupt_policy_disables_only_affected_channel(tmp_path, policy, caplog):
+    store = WatchpostStore(tmp_path / "db")
+    store.upsert_channel(channel(autonomy_mode="auto_merge"))
+    store.upsert_channel(channel(id="good"))
+    with store._connect() as conn:
+        conn.execute("UPDATE channels SET policy_json=? WHERE id='station'", (policy,))
+    channels = {ch.id: ch for ch in store.list_channels()}
+    assert not channels["station"].enabled and channels["station"].autonomy_mode == AutonomyMode.observe
+    assert channels["good"].enabled and "invalid stored policy" in caplog.text
+
+
+def test_shadow_retention_and_failed_brief_retry(tmp_path):
+    class Flaky:
+        name = "test"
+        failed = True
+
+        async def send_message(self, text):
+            if self.failed:
+                raise RuntimeError("not reachable")
+
+    store = WatchpostStore(tmp_path / "db")
+    ch = store.upsert_channel(channel(autonomy_mode="observe"))
+    notifier = Flaky()
+    engine = WatchpostEngine(store, MockAgentBackend(), assessor=Classifier(), notifiers=[notifier])
+    asyncio.run(engine.ingest_messages(ch.id, [msg(1, "station failed")]))
+    now = store.list_observations()[0]["created_at"]
+    store.set_kv("observe_quiet_pending", now)
+    store.set_kv("quiet_digest_queue", [{"title": "notice"}])
+    assert not asyncio.run(engine.send_briefing())["sent"]
+    assert store.get_kv("observe_quiet_pending") and store.get_kv("quiet_digest_queue")
+    notifier.failed = False
+    assert asyncio.run(engine.flush_quiet_digest_if_due()) == 1
+    assert not store.get_kv("observe_quiet_pending")
+    assert store.prune_observations(now=now + 29 * 86400) == 0
+    assert store.prune_observations(now=now + 31 * 86400) == 1

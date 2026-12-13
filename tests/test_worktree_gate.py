@@ -246,55 +246,81 @@ def test_no_shared_high_or_duplicate_fallback(tmp_path):
     assert result.error and not worker.paths
 
 
-def test_gh_strategy_requires_remote_base_and_confirmed_merge(tmp_path, repo, monkeypatch):
+@pytest.mark.parametrize("case", ["successive", "changed_parent", "changed_tree", "pending", "stale"])
+def test_gh_strategy_checks_remote_base_and_actual_result(tmp_path, repo, monkeypatch, case):
+    import json
     from watchpost import merge_gate
 
-    async def run():
-        tree = await prepare(repo, tmp_path / "state", "group", "th_1", target="main")
-        commit(tree.path, "app", "updated")
+    # A local bare fixture stands in for origin. No git push or real gh process.
+    origin = tmp_path / "origin.git"
+    git(repo, "clone", "--bare", "--quiet", str(repo), str(origin))
+    git(repo, "remote", "add", "origin", str(origin))
+    git(origin, "--git-dir=.", "config", "user.name", "Test")
+    git(origin, "--git-dir=.", "config", "user.email", "test@example.invalid")
+    original = git(repo, "rev-parse", "HEAD")
+    commit(repo, "private", "unpublished")
+    local = git(repo, "rev-parse", "HEAD")
+    policy = MergePolicy(strategy="gh_pr_merge")
+
+    async def run(n):
+        base = git(origin, "--git-dir=.", "rev-parse", "main")
+        tree = await prepare(repo, tmp_path / "state", "group", f"th_{n}", target="main", remote=True)
+        assert git(tree.path, "rev-parse", "HEAD") == base
+        assert not (tree.path / "private").exists()
+        commit(tree.path, "app", f"updated {n}")
         head = git(tree.path, "rev-parse", "HEAD")
-        base = git(repo, "rev-parse", "HEAD")
-        policy = MergePolicy(strategy="gh_pr_merge")
-        remote = "stale"
-        state = "OPEN"
         calls = []
+        sha = ""
 
         async def fake_git(cwd, *args):
-            if args[0] == "ls-remote":
-                return remote + "\trefs/heads/main"
+            if args[0] == "ls-remote" and case == "stale":
+                return "stale\trefs/heads/main"
             if args[0] == "push":
                 calls.append(args)
-                assert args == ("push", "origin", f"{head}:refs/heads/watchpost/th_1")
+                assert args == ("push", "origin", f"{head}:refs/heads/watchpost/th_{n}")
+                git(origin, "--git-dir=.", "fetch", "--no-tags", str(repo), head)
                 return ""
             return await real_git(cwd, *args)
 
         async def fake_gh(cwd, *args):
+            nonlocal sha
             assert args[:2] == ("gh", "pr")
             calls.append(args)
             if args[2] == "create":
                 return "https://example.invalid/pull/1"
             if args[2] == "merge":
                 assert args[-2:] == ("--match-head-commit", head)
+                if case != "pending":
+                    parent = base
+                    if case == "changed_parent":
+                        parent = git(origin, "--git-dir=.", "commit-tree", f"{base}^{{tree}}", "-p", base, "-m", "concurrent")
+                    source = base if case == "changed_tree" else head
+                    sha = git(origin, "--git-dir=.", "commit-tree", f"{source}^{{tree}}", "-p", parent, "-p", head, "-m", "merged")
+                    git(origin, "--git-dir=.", "update-ref", "refs/heads/main", sha, base)
                 return ""
-            import json
             return json.dumps({"baseRefOid": base, "baseRefName": "main", "headRefOid": head,
-                               "state": state, "mergeCommit": {"oid": "merged-sha"}})
+                               "state": "MERGED" if sha else "OPEN", "mergeCommit": {"oid": sha}})
 
-        real_git = merge_gate.git
         monkeypatch.setattr(merge_gate, "git", fake_git)
         monkeypatch.setattr(merge_gate, "run", fake_gh)
-        with pytest.raises(GateError, match="Remote target"):
-            await merge(tree, policy)
-        assert not calls
-        remote = base
-        with pytest.raises(GateError, match="not confirmed"):
-            await merge(tree, policy)
-        assert tree.path.exists()
-        state = "MERGED"
-        receipt, _ = await merge(tree, policy)
-        assert receipt == "https://example.invalid/pull/1 merged-sha"
+        if case == "successive":
+            receipt, _ = await merge(tree, policy)
+            assert receipt == f"https://example.invalid/pull/1 {sha}"
+            assert git(repo, "rev-parse", "origin/main") == sha
+            assert git(repo, "rev-parse", "main") == local
+            assert (n == 1) == (base == original)
+        else:
+            pattern = {"pending": "not confirmed", "stale": "Remote target"}.get(case, "ALERT")
+            with pytest.raises(GateError, match=pattern):
+                await merge(tree, policy)
+            assert tree.path.exists()
+            if case == "stale":
+                assert not calls
 
-    asyncio.run(run())
+    real_git = merge_gate.git
+    asyncio.run(run(1))
+    if case == "successive":
+        asyncio.run(run(2))
 
 
 @pytest.mark.parametrize(("preset", "flag"), [
@@ -352,3 +378,104 @@ def test_symlink_redirect_is_not_adopted(repo, tmp_path):
     with pytest.raises(GateError, match="redirected"):
         asyncio.run(prepare(repo, path, "station", "th_safe"))
     assert not git(repo, "status", "--porcelain")
+
+
+@pytest.mark.parametrize("name", [".env", "transient"])
+def test_reverted_changes_still_count(tmp_path, repo, name):
+    tree = asyncio.run(prepare(repo, tmp_path / "state", "group", "th_hidden", target="main"))
+    commit(tree.path, name, "temporary\n" * 2)
+    git(tree.path, "rm", "-q", name)
+    commit(tree.path, "extra", "kept\n")
+    error = "Forbidden path" if name == ".env" else "Changed lines 5 exceed limit"
+    with pytest.raises(GateError, match=error):
+        asyncio.run(merge(tree, MergePolicy(max_changed_lines=4)))
+    assert not (repo / "extra").exists()
+
+
+def test_primary_modified_during_worker_stops_merge(repo, tmp_path):
+    class Drift(Worker):
+        async def start_thread(self, *args, **kwargs):
+            result = await super().start_thread(*args, **kwargs)
+            commit(repo, "unrelated", "external writer")
+            return result
+
+    worker = Drift()
+    engine = engine_for(tmp_path, config(repo), worker)
+    thread, = asyncio.run(engine.ingest_messages("station", [message(1)]))
+    assert thread.status == ThreadStatus.error
+    assert any("ALERT" in note for note in worker.notifications)
+    assert not (repo / thread.id).exists() and (repo / "unrelated").exists()
+    assert any(e.kind == "worker_result" and e.raw_text == "done" for e in engine.store.list_thread_events(thread.id))
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_opt_in_host_commit_for_standard_workers(tmp_path, repo, enabled):
+    class Standard(Worker):
+        async def start_thread(self, title, prompt, *, cwd, channel):
+            assert not channel.high_privilege
+            (cwd / "app").write_text("new")
+            return "ref", AgentResult(raw_text="edits ready")
+
+    ch = config(repo, worker_privilege="standard", merge_policy={"commit_standard_changes": enabled})
+    engine = engine_for(tmp_path, ch, Standard())
+    thread, = asyncio.run(engine.ingest_messages("station", [message(1)]))
+    assert (thread.status == ThreadStatus.completed) == enabled
+    assert (repo / "app").read_text() == ("new" if enabled else "original\n")
+
+
+def test_verification_cannot_read_host_files_or_env_or_write_primary(repo, tmp_path, monkeypatch):
+    from watchpost.verification import verify_command
+    monkeypatch.setenv("SYNTHETIC_PRIVATE_VALUE", "not-for-tests")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    candidate = tmp_path / "verify"
+    candidate.mkdir()
+    check = """
+from pathlib import Path
+import os, sys
+assert 'SYNTHETIC_PRIVATE_VALUE' not in os.environ
+Path("local").touch()
+for action in (lambda: Path(sys.argv[1]).read_text(), lambda: Path(sys.argv[2]).touch()):
+    try:
+        action()
+    except (PermissionError, FileNotFoundError):
+        continue
+    raise AssertionError("escaped verification")
+"""
+    asyncio.run(verify_command(candidate, scratch, [sys.executable, "-c", check, str(repo / "app"), str(repo / "other")]))
+    assert (candidate / "local").exists() and not (repo / "other").exists()
+
+
+def test_integration_waits_for_other_worker_snapshot(tmp_path, repo):
+    async def run():
+        release = asyncio.Event()
+
+        class Staggered(Worker):
+            async def start_thread(self, title, prompt, *, cwd, channel):
+                first = not self.paths
+                result = await super().start_thread(title, prompt, cwd=cwd, channel=channel)
+                if not first:
+                    await release.wait()
+                return result
+
+        worker = Staggered(parallel=True)
+        engine = engine_for(tmp_path, config(repo), worker)
+        target = engine._workspace_lock(repo)
+        tasks = [asyncio.create_task(engine.ingest_messages("station", [message(n)])) for n in (1, 2)]
+        try:
+            async with asyncio.timeout(8):
+                async with target._cond:
+                    while not target._waiting_writers:
+                        # Waiting writers do not notify readers, so yield the condition.
+                        try:
+                            await asyncio.wait_for(target._cond.wait(), timeout=0.05)
+                        except TimeoutError:
+                            pass
+                    assert target._readers == 1 and not target._writer_active
+                    assert git(repo, "rev-list", "--count", "--merges", "HEAD") == "0"
+        finally:
+            release.set()
+            results = await asyncio.gather(*tasks)
+        assert all(thread.status == ThreadStatus.completed for (thread,) in results)
+
+    asyncio.run(run())

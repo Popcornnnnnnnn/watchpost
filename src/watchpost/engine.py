@@ -10,7 +10,7 @@ import logging
 import re
 import time
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -21,7 +21,7 @@ from watchpost.bubbles import format_completion_bubbles, strip_markdown
 from watchpost.context import assemble_group_context, match_group_thread
 from watchpost.debouncer import BurstDebouncer
 from watchpost.filters import is_small_talk_only, rejection_reason
-from watchpost.merge_gate import merge
+from watchpost.merge_gate import clean, merge
 from watchpost.models import (
     AgentResult,
     AutonomyMode,
@@ -48,7 +48,7 @@ from watchpost.prompts import (
 )
 from watchpost.security import redact_secrets
 from watchpost.store import WatchpostStore
-from watchpost.worktree import GateError, git, prepare
+from watchpost.worktree import GateError, Worktree, git, prepare
 
 logger = logging.getLogger("watchpost.engine")
 
@@ -143,17 +143,33 @@ class WatchpostEngine:
             self._thread_locks[thread_id] = lock
         return lock
 
-    @asynccontextmanager
-    async def _acquire_turn(self, cwd: Path, *, write_lock: bool = False) -> AsyncIterator[None]:
+    def _workspace_lock(self, cwd: Path) -> _AsyncRWLock:
         key = str(Path(cwd).expanduser().resolve())
         rw_lock = self._workspace_rw_locks.get(key)
         if rw_lock is None:
             rw_lock = _AsyncRWLock()
             self._workspace_rw_locks[key] = rw_lock
+        return rw_lock
+
+    @asynccontextmanager
+    async def _acquire_turn(self, cwd: Path, *, write_lock: bool = False) -> AsyncIterator[None]:
+        rw_lock = self._workspace_lock(cwd)
         lock_cm = rw_lock.write() if write_lock else rw_lock.read()
         async with lock_cm:
             async with self._turn_semaphore:
                 yield
+
+    @asynccontextmanager
+    async def _guard_primary(self, tree: Worktree, target: str) -> AsyncIterator[None]:
+        # Readers can overlap; a host merge waits until every worker has
+        # checked for out-of-band writes. Do not take a second turn permit.
+        async with self._workspace_lock(tree.repo).read():
+            before = await tree.primary_state(target)
+            try:
+                yield
+            finally:
+                if await tree.primary_state(target) != before:
+                    raise GateError("ALERT: primary checkout or target changed during worker execution. Inspect before retrying")
 
     def _check_turn_policy(self, channel: ChannelConfig, thread: ThreadRecord) -> None:
         current = self.store.get_channel(channel.id)
@@ -178,23 +194,32 @@ class WatchpostEngine:
     ) -> tuple[str, AgentResult, str]:
         writable = personal or approved_go or channel.autonomy_mode.writable
         tree = None
+        result = None
         report = ""
+        target = channel.merge_policy.target_branch if channel.merge_enabled else ""
+        remote = channel.merge_enabled and channel.merge_policy.strategy == "gh_pr_merge"
+        host_commit = channel.merge_enabled and not channel.high_privilege and channel.merge_policy.commit_standard_changes
         try:
             self._check_turn_policy(channel, thread)
             worker = channel
             if writable and not personal:
                 tree = await prepare(
                     cwd, self.store.db_path.parent, channel.id, thread.id,
-                    target=channel.merge_policy.target_branch if channel.merge_enabled else "",
+                    target=target, remote=remote,
                 )
                 if tree:
                     cwd = tree.cwd
-                    prompt = isolated_prompt(prompt, cwd, merge_enabled=channel.merge_enabled)
+                    prompt = isolated_prompt(prompt, cwd, merge_enabled=channel.merge_enabled and not host_commit)
+                    if host_commit:
+                        await clean(tree.path)
+                        initial_head = await tree.check()
+                        prompt += " Leave only intended edits. The host will commit all non-ignored changes."
                     worker = channel.model_copy(update={"workspace_dir": str(cwd)})
                     worker._isolated_cwd = cwd
                 elif channel.high_privilege or channel.merge_enabled:
                     raise GateError("High privilege and merge require an isolated Git checkout")
-            async with self._acquire_turn(cwd, write_lock=writable):
+            guard = self._guard_primary(tree, "" if remote else target) if tree else nullcontext()
+            async with guard, self._acquire_turn(cwd, write_lock=writable):
                 self._check_turn_policy(channel, thread)
                 if ref:
                     result = await self._invoke_steer_thread(
@@ -209,6 +234,10 @@ class WatchpostEngine:
                     # Release the turn permit before waiting for the shared target.
                     async with self._acquire_turn(tree.repo, write_lock=True):
                         self._check_turn_policy(channel, thread)
+                        if host_commit and await tree.check() == initial_head:
+                            if await git(tree.path, "status", "--porcelain", "--untracked-files=all"):
+                                await git(tree.path, "add", "-A", "--", ".")
+                                await git(tree.path, "commit", "-m", f"Apply {tree.branch}")
                         receipt, head = await merge(
                             tree, channel.merge_policy, check_policy=lambda: self._check_turn_policy(channel, thread),
                         )
@@ -228,7 +257,14 @@ class WatchpostEngine:
                 report += f" · Cleanup failed: {exc}"
             else:
                 reason = f"Execution blocked: {exc}"
-                result = AgentResult(raw_text=reason, error=reason)
+                if result is not None:
+                    self.store.add_thread_event(ThreadEvent(
+                        thread_id=thread.id, kind="worker_result", raw_text=result.raw_text,
+                        summary_bubbles=result.summary_bubbles, suggested_reply=result.suggested_reply,
+                        needs_attention=result.needs_attention,
+                    ))
+                result = AgentResult(raw_text=reason, error=reason,
+                                     triage_mode=result.triage_mode if result else TriageMode.mode_1_qa)
                 report = f"Retained {tree.branch} · {tree.path}" if tree else ""
         return ref, result, report
 
@@ -635,9 +671,9 @@ class WatchpostEngine:
         raw_queue = self.store.get_kv("quiet_digest_queue", [])
         queue = [x for x in raw_queue if isinstance(x, dict)] if isinstance(raw_queue, list) else []
 
+        pending = self.store.get_kv("observe_quiet_pending", False)
         recent_items: list[dict[str, Any]] = []
         if queue:
-            self.store.set_kv("quiet_digest_queue", [])
             bubbles = self.format_briefing_bubbles(queue, is_quiet_flush=True)
             queued_flushed = len(queue)
         else:
@@ -697,9 +733,15 @@ class WatchpostEngine:
             bubbles.append("\n".join([header, *(
                 f"{item['channel_id']} · {item['category']} · {item['reason']}" for item in samples
             )]))
-        self.store.set_kv("observe_quiet_pending", False)
         for bubble in bubbles:
-            await self._send_owner_reply(notifier_name, bubble)
+            if not await self._send_owner_reply(notifier_name, bubble):
+                return {"sent": False, "queued_flushed": 0, "bubbles": bubbles}
+        if queue:
+            latest = self.store.get_kv("quiet_digest_queue", [])
+            if isinstance(latest, list):
+                self.store.set_kv("quiet_digest_queue", [item for item in latest if item not in queue])
+        if pending and self.store.get_kv("observe_quiet_pending", False) == pending:
+            self.store.set_kv("observe_quiet_pending", False)
         self.store.set_kv("last_brief_sent_at", now)
         return {"sent": True, "queued_flushed": queued_flushed, "bubbles": bubbles}
 
@@ -709,7 +751,7 @@ class WatchpostEngine:
         if self.get_quiet_status(now_ts=now_ts)["active"]:
             return 0
         raw_queue = self.store.get_kv("quiet_digest_queue", [])
-        if not raw_queue and not self.store.get_kv("observe_quiet_pending", False):
+        if not (isinstance(raw_queue, list) and raw_queue) and not self.store.get_kv("observe_quiet_pending", False):
             return 0
         res = await self.send_briefing(now_ts=now_ts)
         return int(res.get("queued_flushed") or 0)
@@ -775,7 +817,8 @@ class WatchpostEngine:
                 logger.warning("Notifier %s notify_completion failed: %s", ntf.name, exc)
         return pairs
 
-    async def _send_owner_reply(self, notifier_name: str, text: str) -> None:
+    async def _send_owner_reply(self, notifier_name: str, text: str) -> bool:
+        delivered = True
         targets = [n for n in self.notifiers if n.name == notifier_name] or self.notifiers
         for ntf in targets:
             try:
@@ -783,7 +826,9 @@ class WatchpostEngine:
                 if callable(sender_fn):
                     await sender_fn(text)
             except Exception as exc:
+                delivered = False
                 logger.warning("Notifier %s send_message failed: %s", ntf.name, redact_secrets(str(exc)))
+        return delivered
 
     async def _on_debounced_error(self, key: str, items: list[NormalizedMessage], exc: Exception) -> None:
         safe_err = redact_secrets(str(exc))
@@ -884,7 +929,7 @@ class WatchpostEngine:
 
         if shadow:
             if self.get_quiet_status()["active"]:
-                self.store.set_kv("observe_quiet_pending", True)
+                self.store.set_kv("observe_quiet_pending", time.time())
             self.store.advance_channel_cursor(channel_id, max_pos, max_ms)
             return []
 

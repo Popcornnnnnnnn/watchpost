@@ -97,6 +97,7 @@ class MergePolicy(BaseModel):
     enabled: bool | None = None  # inherit auto_merge when unset
     strategy: Literal["local_merge", "gh_pr_merge"] = "local_merge"
     target_branch: str = "main"
+    commit_standard_changes: bool = False
     verify_cmd: list[str] = Field(default_factory=list)
     max_changed_lines: int = Field(default=300, ge=0)
     forbidden_paths: list[str] = Field(default_factory=lambda: [".github", ".env*", ".gitmodules"])
