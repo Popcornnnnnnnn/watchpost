@@ -15,6 +15,14 @@ Watches selected chat channels, runs local triage + your coding agent (`Antigrav
 
 ![Watchpost overview](site/assets/og-watchpost.png)
 
+## Install with your AI agent
+
+Skip manual bot setup, `.env` wiring, and daemon flags — send this to **Claude Code, Codex, Cursor, or any coding agent**:
+
+```text
+Install and set up https://github.com/Popcornnnnnnnn/watchpost on my machine. Follow its README: install watchpost-agent via uv or pipx, help me pair my notification channel (e.g. Telegram) and enroll my first chat channel, install the background service, and verify everything passes `watchpost doctor --live`.
+```
+
 ## How It Works
 
 ```mermaid
@@ -72,6 +80,9 @@ Replace the sample `verify_cmd` with your offline test argv. It runs on a fresh 
 
 Local merging requires a clean checkout of the target. Explicit `gh_pr_merge` fetches the remote base and publishes the worker branch using origin and GitHub CLI. It leaves local branches alone. GitHub pins only the PR head. Watchpost checks the resulting parents and tree **after** merging and alerts on a mismatch. Inspect the remote PR before retrying. A consumed `go` is never replayed automatically.
 
+<details>
+<summary><strong>Manual setup, CLI commands &amp; Plugin SDK reference (for agents or manual install)</strong></summary>
+
 ## Quickstart (5-Minute Onboarding)
 
 Requires Python `3.11+`:
@@ -84,6 +95,9 @@ uv tool install git+https://github.com/Popcornnnnnnnn/watchpost.git
 # Or install from source
 git clone https://github.com/Popcornnnnnnnn/watchpost.git && cd watchpost
 uv sync --all-extras
+
+# Or run the multi-arch GHCR container (amd64 / arm64; mount config/data + agent CLI)
+docker run --rm ghcr.io/popcornnnnnnnn/watchpost:latest demo
 ```
 
 ### 1. Guided Setup & `.env` Credentials
@@ -162,6 +176,8 @@ uv run pytest -q
 ```
 
 > Use `sandbox-ui` (`http://127.0.0.1:8799`) to chat on the left as an outside colleague and reply/approve `"go"` on the right as your phone.
+
+</details>
 
 ## Architecture, License & Roadmap
 

@@ -15,6 +15,14 @@
 
 ![Watchpost 概览](site/assets/og-watchpost.png)
 
+## 让 AI Agent 帮你安装
+
+不用手动折腾机器人配对、`.env` 凭据和后台守护进程——直接把下面这段话发给 **Claude Code、Codex、Cursor 或任意编程 Agent**：
+
+```text
+帮我安装并配置 https://github.com/Popcornnnnnnnn/watchpost。按仓库里的 README.zh-CN.md 执行：通过 uv 或 pipx 安装 watchpost-agent，引导我配对手机通知入口（如 Telegram）并注册第一个监听频道，安装后台自启服务，最后跑通 `watchpost doctor --live` 验证。
+```
+
 ## 工作原理
 
 ```mermaid
@@ -72,6 +80,9 @@ Git 项目收到 `go` 或自动修复时，每个线程在数据库旁的 `workt
 
 本地合并要求当前检出目标分支且目录干净。显式选择 `gh_pr_merge` 时，宿主从 origin 获取远端基线、推送工作分支并使用 GitHub CLI 合并，保留本地分支原状。GitHub 只能锁定 PR 的 head，宿主在**合并后**核对实际父提交和文件树，发现偏差会告警。失败后请先核对远端 PR。已消费的 `go` 不会自动重放。
 
+<details>
+<summary><strong>手动安装步骤、CLI 命令与插件 SDK 参考（供 Agent 或手动排查参考）</strong></summary>
+
 ## 快速开始（5 分钟上手）
 
 需要 Python `3.11+`：
@@ -84,6 +95,9 @@ uv tool install git+https://github.com/Popcornnnnnnnn/watchpost.git
 # 或从源码安装
 git clone https://github.com/Popcornnnnnnnn/watchpost.git && cd watchpost
 uv sync --all-extras
+
+# 或运行多架构 GHCR 容器（amd64 / arm64；需自行挂载配置/数据目录与智能体 CLI）
+docker run --rm ghcr.io/popcornnnnnnnn/watchpost:latest demo
 ```
 
 ### 1. 引导式配置与 `.env` 凭据
@@ -162,6 +176,8 @@ uv run pytest -q
 ```
 
 > 打开 `sandbox-ui`（`http://127.0.0.1:8799`）可在左侧以外部同事身份发消息，在右侧以你的手机身份回复或批准 `"go"`。
+
+</details>
 
 ## 架构、许可证与路线图
 
