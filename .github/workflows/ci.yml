@@ -39,7 +39,13 @@ jobs:
           if git diff --quiet --no-renames "$BASE" HEAD -- ':!docs/' ':!site/' ':!README.zh-CN.md' ':!AGENTS.md' ':!CONTRIBUTING.md'; then
             echo "docs_only=true" >> "$GITHUB_OUTPUT"
           fi
-          if git diff --quiet --no-renames "$BASE" HEAD -- 'src/watchpost/cli.py' 'src/watchpost/daemon.py' 'src/watchpost/notifiers/imessage.py' 'src/watchpost/setup_wizard.py' 'src/watchpost/verification.py' pyproject.toml uv.lock .github/workflows/ci.yml; then
+          mac_inputs=(
+            src/watchpost/{cli,config,daemon,setup_wizard,verification}.py
+            src/watchpost/notifiers/{__init__,imessage}.py
+            tests/{test_config_cli,test_notifiers,test_sdk_plugins_setup,test_v03_parity}.py
+            pyproject.toml uv.lock .github/workflows/ci.yml
+          )
+          if git diff --quiet --no-renames "$BASE" HEAD -- "${mac_inputs[@]}"; then
             echo "linux_only=true" >> "$GITHUB_OUTPUT"
           fi
           echo "regular=true" >> "$GITHUB_OUTPUT"
