@@ -3,25 +3,64 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
     branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '17 4 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      docs_only: ${{ steps.scope.outputs.docs_only }}
+      linux_only: ${{ steps.scope.outputs.linux_only }}
+      regular: ${{ steps.scope.outputs.regular }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+      - id: scope
+        if: github.ref_type != 'tag'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # Manual runs and missing history keep all checks enabled.
+          git cat-file -e "$BASE^{commit}" 2>/dev/null || exit 0
+          git -c core.whitespace=-blank-at-eol diff --check "$BASE" HEAD -- docs/ '*.md'
+          if git diff --quiet --no-renames "$BASE" HEAD -- ':!docs/' ':!site/' ':!README.zh-CN.md' ':!AGENTS.md' ':!CONTRIBUTING.md'; then
+            echo "docs_only=true" >> "$GITHUB_OUTPUT"
+          fi
+          if git diff --quiet --no-renames "$BASE" HEAD -- 'src/watchpost/cli.py' 'src/watchpost/daemon.py' 'src/watchpost/notifiers/imessage.py' 'src/watchpost/setup_wizard.py' 'src/watchpost/verification.py' pyproject.toml uv.lock .github/workflows/ci.yml; then
+            echo "linux_only=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "regular=true" >> "$GITHUB_OUTPUT"
+
   test-and-build:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
     name: ${{ matrix.os }} · Python ${{ matrix.python-version }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-        python-version: ["3.11", "3.12", "3.13"]
+        os: ${{ fromJSON(needs.changes.outputs.linux_only == 'true' && '["ubuntu-latest"]' || '["ubuntu-latest","macos-latest"]') }}
+        python-version: ${{ fromJSON(needs.changes.outputs.regular == 'true' && '["3.12"]' || '["3.11","3.12","3.13"]') }}
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v7
         with:
           python-version: ${{ matrix.python-version }}
 
